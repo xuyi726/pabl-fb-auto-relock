@@ -1,0 +1,1537 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# PABL-FB 自动化伪回锁一键脚本（macOS / Linux 版，完全兼容 macOS 自带 Bash 3.2）
+# 原作者: coolapk@WASD_Destroy (https://github.com/WASDDestroy/post-abl-fastboot)
+# 二改及封装自动化脚本: coolapk@許憶 (https://github.com/xuyi726/pabl-fb-auto-relock)
+# 本脚本完全免费开源，严禁使用此脚本给他人收费代刷！
+# ==============================================================================
+
+set -u
+set -o pipefail
+
+WINDOW_TITLE="原作者coolapk@WASD_Destroy 二改及封装自动化脚本coolapk@許憶 此脚本已在github开源"
+REPO_URL="https://github.com/xuyi726/pabl-fb-auto-relock"
+UPSTREAM_URL="https://github.com/WASDDestroy/post-abl-fastboot"
+UPDATE_JSON_URL="https://raw.githubusercontent.com/WASDDestroy/post-abl-fastboot/main/update.json"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CORE_PY="$SCRIPT_DIR/scripts/pabl_core.py"
+DOWNLOAD_DIR="$SCRIPT_DIR/downloads"
+BACKUPS_ROOT="$SCRIPT_DIR/backups"
+
+OS_TYPE="$(uname -s)"
+if [ "$OS_TYPE" = "Darwin" ]; then
+    TOOLS_DIR="$SCRIPT_DIR/platform-tools-mac"
+    PT_ZIP_NAME="platform-tools-latest-darwin.zip"
+else
+    TOOLS_DIR="$SCRIPT_DIR/platform-tools-linux"
+    PT_ZIP_NAME="platform-tools-latest-linux.zip"
+fi
+
+mkdir -p "$DOWNLOAD_DIR" "$BACKUPS_ROOT"
+
+# CLI 参数
+OPT_MENU=0
+OPT_RESTORE=0
+OPT_FLASH_ABL=0
+OPT_DRY_RUN=0
+OPT_MIRROR=""
+OPT_SERIAL=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --menu|-m)          OPT_MENU=1 ;;
+        --restore|-r)       OPT_RESTORE=1 ;;
+        --flash-abl-xbl)    OPT_FLASH_ABL=1 ;;
+        --dry-run)          OPT_DRY_RUN=1 ;;
+        --mirror)           shift; OPT_MIRROR="${1:-}" ;;
+        --serial|-s)        shift; OPT_SERIAL="${1:-}" ;;
+        --help|-h)
+            echo "用法: bash mac一键伪回锁.sh [--restore] [--flash-abl-xbl] [--menu] [--dry-run] [--mirror URL] [--serial ID]"
+            exit 0
+            ;;
+        *)
+            echo "[!] 忽略未知参数: $1"
+            ;;
+    esac
+    shift || true
+done
+
+# 颜色定义
+C_RESET='\033[0m'
+C_RED='\033[1;31m'
+C_GREEN='\033[1;32m'
+C_YELLOW='\033[1;33m'
+C_CYAN='\033[1;36m'
+C_GRAY='\033[0;37m'
+
+LOG_FILE=""
+DEVICE_MODIFIED=0
+CURRENT_BACKUP_DIR=""
+ADB_BIN=""
+FASTBOOT_BIN=""
+
+set_window_title() {
+    printf '\033]0;%s\007\033]1;%s\007\033]2;%s\007' "$WINDOW_TITLE" "$WINDOW_TITLE" "$WINDOW_TITLE"
+}
+
+log_line() {
+    if [ -n "$LOG_FILE" ]; then
+        printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE" 2>/dev/null || true
+    fi
+}
+
+info() { printf "${C_CYAN}[*] %s${C_RESET}\n" "$1"; log_line "INFO: $1"; }
+ok()   { printf "${C_GREEN}[+] %s${C_RESET}\n" "$1"; log_line "OK: $1"; }
+warn() { printf "${C_YELLOW}[!] %s${C_RESET}\n" "$1"; log_line "WARN: $1"; }
+err()  { printf "${C_RED}[X] %s${C_RESET}\n" "$1"; log_line "ERROR: $1"; }
+
+to_lower() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+to_upper() {
+    printf '%s' "$1" | tr '[:lower:]' '[:upper:]'
+}
+
+json_get() {
+    local json_str="$1"
+    local expr="$2"
+    python3 -c '
+import json, sys
+data = json.loads(sys.argv[1])
+keys = sys.argv[2].split(".")
+cur = data
+for k in keys:
+    if isinstance(cur, dict):
+        cur = cur.get(k, "")
+    elif isinstance(cur, list) and k.isdigit():
+        cur = cur[int(k)]
+    else:
+        cur = ""
+        break
+if isinstance(cur, bool):
+    print("true" if cur else "false")
+elif cur is None:
+    print("")
+elif isinstance(cur, (dict, list)):
+    print(json.dumps(cur, ensure_ascii=False))
+else:
+    print(cur)
+' "$json_str" "$expr"
+}
+
+show_failure_advice() {
+    local msg="$1"
+    echo ""
+    printf "${C_RED}================================================================================${C_RESET}\n"
+    printf "${C_RED}【操作中断 / 失败提示与应对方案】${C_RESET}\n"
+    printf "${C_YELLOW}错误详情: %s${C_RESET}\n" "$msg"
+    printf "${C_RED}--------------------------------------------------------------------------------${C_RESET}\n"
+    if [ "$DEVICE_MODIFIED" -eq 0 ]; then
+        printf "${C_GREEN}[OK] 手机安全状态: 【未修改任何分区】！您的手机未被更改，放心吧，老铁。${C_RESET}\n"
+        printf "${C_CYAN}排查建议:${C_RESET}\n"
+        echo "  1. 若提示无 Root：请先在 KernelSU / Magisk / APatch 授予 Shell(ADB) Root 权限，或进入 Fastboot 模式运行。"
+        echo "  2. 若提示下载失败：可加国内加速前缀重跑，例如: bash mac一键伪回锁.sh --mirror https://gh-proxy.com"
+        echo "  3. 若提示 OTA 未完成：请先重启手机使系统更新生效后再运行。"
+        echo "  4. 若提示电量不足：请先充电至 20% 以上再执行。"
+    else
+        printf "${C_RED}[警告] 手机安全状态: 写盘阶段发生中断！请勿立刻拔线或盲目重启！${C_RESET}\n"
+        if [ -n "$CURRENT_BACKUP_DIR" ]; then
+            printf "${C_YELLOW}请立即查看已自动生成的详细救援指南:${C_RESET}\n"
+            echo "  $CURRENT_BACKUP_DIR/失败救援指南.txt"
+        fi
+        printf "${C_YELLOW}若手机仍在线，请使用 bash mac一键伪回锁.sh --restore 按『先 GPT 后 boot』顺序恢复原厂备份！${C_RESET}\n"
+    fi
+    if [ -n "$LOG_FILE" ]; then
+        echo "完整运行日志: $LOG_FILE"
+    fi
+    printf "${C_RED}================================================================================${C_RESET}\n"
+}
+
+die() {
+    local msg="$1"
+    err "$msg"
+    show_failure_advice "$msg"
+    echo ""
+    read -r -p "请仔细阅读上方提示后按回车键退出..." _ || true
+    exit 1
+}
+
+# ==============================================================================
+# 1. 环境前置检查（python3 / curl / unzip + platform-tools）
+# ==============================================================================
+check_base_deps() {
+    if [ ! -f "$CORE_PY" ]; then
+        die "未找到核心辅助文件: $CORE_PY，请完整解压整个仓库后再运行！"
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        die "未检测到 python3！在 macOS 上请先运行 xcode-select --install 或从官网安装 Python 3。"
+    fi
+}
+
+http_download() {
+    local url="$1"
+    local outfile="$2"
+    local timeout_sec="${3:-60}"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fL --connect-timeout 15 --max-time "$timeout_sec" -A "pabl-fb-auto-relock/1.0" -o "$outfile" "$url" 2>/dev/null
+        return $?
+    fi
+    python3 -c '
+import sys, urllib.request
+url, out, t = sys.argv[1], sys.argv[2], int(sys.argv[3])
+req = urllib.request.Request(url, headers={"User-Agent": "pabl-fb-auto-relock/1.0"})
+with urllib.request.urlopen(req, timeout=t) as r, open(out, "wb") as f:
+    while True:
+        chunk = r.read(65536)
+        if not chunk: break
+        f.write(chunk)
+' "$url" "$outfile" "$timeout_sec" 2>/dev/null
+}
+
+ensure_platform_tools() {
+    if [ -x "$TOOLS_DIR/adb" ] && [ -x "$TOOLS_DIR/fastboot" ]; then
+        ADB_BIN="$TOOLS_DIR/adb"
+        FASTBOOT_BIN="$TOOLS_DIR/fastboot"
+        ok "已加载内置 platform-tools: $TOOLS_DIR"
+        return 0
+    fi
+    if [ -x "$SCRIPT_DIR/platform-tools/adb" ] && [ -x "$SCRIPT_DIR/platform-tools/fastboot" ]; then
+        ADB_BIN="$SCRIPT_DIR/platform-tools/adb"
+        FASTBOOT_BIN="$SCRIPT_DIR/platform-tools/fastboot"
+        ok "已加载同目录 platform-tools: $SCRIPT_DIR/platform-tools"
+        return 0
+    fi
+    if command -v adb >/dev/null 2>&1 && command -v fastboot >/dev/null 2>&1; then
+        ADB_BIN="$(command -v adb)"
+        FASTBOOT_BIN="$(command -v fastboot)"
+        ok "已加载系统 PATH 中的 ADB/Fastboot: $(dirname "$ADB_BIN")"
+        return 0
+    fi
+
+    warn "未检测到 adb / fastboot，正在自动下载 Google 官方 platform-tools ($OS_TYPE)..."
+    local zip_path="$DOWNLOAD_DIR/$PT_ZIP_NAME"
+    local dl_ok=0
+    local u
+    for u in "https://dl.google.com/android/repository/$PT_ZIP_NAME" \
+             "https://googledownloads.cn/android/repository/$PT_ZIP_NAME"; do
+        info "下载 platform-tools: $u"
+        if http_download "$u" "$zip_path" 180; then
+            dl_ok=1
+            break
+        fi
+        warn "下载失败，切换备用地址..."
+    done
+    if [ "$dl_ok" -ne 1 ]; then
+        die "无法自动下载 Google platform-tools！在 macOS 上也可以通过 brew install android-platform-tools 安装，或手动解压到 $TOOLS_DIR"
+    fi
+
+    info "正在解压 platform-tools..."
+    local tmp_ext="$DOWNLOAD_DIR/.pt_extract"
+    rm -rf "$tmp_ext" "$TOOLS_DIR"
+    mkdir -p "$tmp_ext"
+    python3 -c '
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    z.extractall(sys.argv[2])
+' "$zip_path" "$tmp_ext"
+    mv "$tmp_ext/platform-tools" "$TOOLS_DIR"
+    rm -rf "$tmp_ext"
+    chmod +x "$TOOLS_DIR/adb" "$TOOLS_DIR/fastboot" 2>/dev/null || true
+    # macOS 移除下载隔离属性，防止 Gatekeeper 拦截
+    if [ "$OS_TYPE" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+        xattr -dr com.apple.quarantine "$TOOLS_DIR" 2>/dev/null || true
+    fi
+    if [ -x "$TOOLS_DIR/adb" ] && [ -x "$TOOLS_DIR/fastboot" ]; then
+        ADB_BIN="$TOOLS_DIR/adb"
+        FASTBOOT_BIN="$TOOLS_DIR/fastboot"
+        ok "platform-tools 自动配置完成！"
+        return 0
+    fi
+    die "platform-tools 解压异常，请手动安装 adb / fastboot。"
+}
+
+# ==============================================================================
+# 2. 官方 manifest 拉取（含多镜像加速 + v3.0.0 离线兜底）与多节点下载校验
+# ==============================================================================
+MANIFEST_FILE="$DOWNLOAD_DIR/update_latest.json"
+MANIFEST_SOURCE=""
+
+write_fallback_manifest() {
+    cat > "$MANIFEST_FILE" <<'EOF'
+{
+  "schemaVersion": 2,
+  "version": "v3.0.0",
+  "versionCode": 235,
+  "zipUrl": "https://github.com/WASDDestroy/post-abl-fastboot/releases/download/v3.0.0/pabl_ota_bridge.zip",
+  "devices": {
+    "sm8750/lenovo-tb522": {
+      "version": "v3.0.0",
+      "versionCode": 235,
+      "imgUrl": "https://github.com/WASDDestroy/post-abl-fastboot/releases/download/v3.0.0/PABL-FB_TB522_20261226.img",
+      "sha256": "b0b27ab9144bcb25c73e55669d9fd0d94b3847b362f69bb37684d6b0ef2461ed",
+      "aliases": ["mojito", "TB522FU", "lenovo-tb522"]
+    },
+    "sm8750/xiaomi-haotian": {
+      "version": "v3.0.0",
+      "versionCode": 235,
+      "imgUrl": "https://github.com/WASDDestroy/post-abl-fastboot/releases/download/v3.0.0/PABL-FB_HAOTIAN_20261226.img",
+      "sha256": "45e3a2e149e4984254a2210864bd5162bb2f497e04746495d6a63842848ccd29",
+      "aliases": ["haotian", "24101PNB7C", "2410DPN6CC", "Xiaomi 15 Pro", "xiaomi-haotian"]
+    },
+    "sm8750/xiaomi-dada": {
+      "version": "v3.0.0",
+      "versionCode": 235,
+      "imgUrl": "https://github.com/WASDDestroy/post-abl-fastboot/releases/download/v3.0.0/PABL-FB_DADA_20261226.img",
+      "sha256": "4174fd6397a3f0d377ceea5e6b8cfbf9b1fa38b3557793fb34ad97dbd757c08b",
+      "aliases": ["dada", "24129PN74C", "24129PN74G", "24129PN74I", "Xiaomi 15", "xiaomi-dada"]
+    },
+    "sm8750/xiaomi-warsaw": {
+      "version": "v3.0.0",
+      "versionCode": 235,
+      "imgUrl": "https://github.com/WASDDestroy/post-abl-fastboot/releases/download/v3.0.0/PABL-FB_WARSAW_20261226.img",
+      "sha256": "177c8a1b08407a5a636cb46083c169dbb88a557e71c7b4018292c905999c595d",
+      "aliases": ["warsaw", "M332BF", "Redmi K90 Ultra", "xiaomi-warsaw"]
+    },
+    "sm8475/xiaomi-mayfly": {
+      "version": "v3.0.0",
+      "versionCode": 235,
+      "imgUrl": "https://github.com/WASDDestroy/post-abl-fastboot/releases/download/v3.0.0/PABL-FB_MAYFLY_20261226.img",
+      "sha256": "b67a93f8ed8b609a3eee99a11db11f6dbc5c6e087cf4fea46c5afe3fe5141075",
+      "aliases": ["mayfly", "2206123SC", "L3S", "Xiaomi 12S", "xiaomi-mayfly"]
+    }
+  }
+}
+EOF
+}
+
+fetch_manifest() {
+    local tmp="$MANIFEST_FILE.tmp"
+    local urls=()
+    if [ -n "$OPT_MIRROR" ]; then
+        urls+=("${OPT_MIRROR%/}/$UPDATE_JSON_URL")
+    fi
+    urls+=(
+        "$UPDATE_JSON_URL"
+        "https://gh-proxy.com/$UPDATE_JSON_URL"
+        "https://ghfast.top/$UPDATE_JSON_URL"
+        "https://mirror.ghproxy.com/$UPDATE_JSON_URL"
+    )
+    local u
+    for u in "${urls[@]}"; do
+        if http_download "$u" "$tmp" 15; then
+            if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "devices" in d and "version" in d' "$tmp" 2>/dev/null; then
+                mv "$tmp" "$MANIFEST_FILE"
+                local ver
+                ver="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$MANIFEST_FILE")"
+                MANIFEST_SOURCE="在线同步最新官方清单 ($ver)"
+                return 0
+            fi
+        fi
+        rm -f "$tmp"
+    done
+
+    if [ -f "$MANIFEST_FILE" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "devices" in d' "$MANIFEST_FILE" 2>/dev/null; then
+        local ver
+        ver="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version","unknown"))' "$MANIFEST_FILE")"
+        MANIFEST_SOURCE="本地缓存官方清单 ($ver)"
+        return 0
+    fi
+    write_fallback_manifest
+    MANIFEST_SOURCE="内置兜底官方清单 (v3.0.0)"
+}
+
+download_with_fallback() {
+    local url="$1"
+    local outfile="$2"
+    local exp_sha="${3:-}"
+
+    if [ -f "$outfile" ] && [ -n "$exp_sha" ]; then
+        local cur_sha
+        cur_sha="$(python3 "$CORE_PY" sha256 "$outfile" 2>/dev/null || true)"
+        if [ "$(to_lower "$cur_sha")" = "$(to_lower "$exp_sha")" ]; then
+            ok "本地缓存文件 SHA-256 校验通过，直接复用: $(basename "$outfile")"
+            return 0
+        fi
+        rm -f "$outfile"
+    fi
+
+    local urls=()
+    if [ -n "$OPT_MIRROR" ]; then
+        urls+=("${OPT_MIRROR%/}/$url")
+    fi
+    urls+=("$url")
+    case "$url" in
+        https://github.com/*|https://raw.githubusercontent.com/*)
+            urls+=(
+                "https://gh-proxy.com/$url"
+                "https://ghfast.top/$url"
+                "https://mirror.ghproxy.com/$url"
+            )
+            ;;
+    esac
+
+    local tmp="$outfile.downloading"
+    local u
+    for u in "${urls[@]}"; do
+        rm -f "$tmp"
+        info "尝试下载: $u"
+        if http_download "$u" "$tmp" 180; then
+            if [ -n "$exp_sha" ]; then
+                local got
+                got="$(python3 "$CORE_PY" sha256 "$tmp" 2>/dev/null || true)"
+                if [ "$(to_lower "$got")" != "$(to_lower "$exp_sha")" ]; then
+                    warn "SHA-256 不匹配 (got=${got:0:16}..., exp=${exp_sha:0:16}...)，切换下一节点..."
+                    rm -f "$tmp"
+                    continue
+                fi
+            fi
+            mv "$tmp" "$outfile"
+            ok "下载并校验完成: $(basename "$outfile")"
+            return 0
+        fi
+        warn "节点下载失败，切换下一节点..."
+        rm -f "$tmp"
+    done
+    return 1
+}
+
+# ===================＝================================================================================
+show_banner_and_devices() {
+    clear 2>/dev/null || true
+    set_window_title
+
+    printf "${C_CYAN}================================================================================${C_RESET}\n"
+    printf "${C_CYAN}原作者coolapk@WASD_Destroy 二改及封装自动化脚本coolapk@許憶${C_RESET}\n"
+    printf "${C_RED}此脚本已在github开源 如您是收费获取的 请要回来并拉黑 收费司马 收费司马 收费司马 不止司马还司全价${C_RESET}\n"
+    printf "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}\n"
+    printf "${C_GREEN}免费开源地址 : %s${C_RESET}\n" "$REPO_URL"
+    printf "${C_GRAY}上游原版项目 : %s${C_RESET}\n" "$UPSTREAM_URL"
+    printf "${C_YELLOW}合规声明     : 本脚本免费开源，严禁使用此脚本给他人使用/代刷收费！${C_RESET}\n"
+    printf "${C_GRAY}               所有固件均直接从原作者官方 GitHub Release 下载并强校验，不做二次打包。${C_RESET}\n"
+    printf "${C_CYAN}================================================================================${C_RESET}\n"
+    echo ""
+    printf "【当前支持 NO_AVB 伪回锁的机型列表】 (%s)\n" "$MANIFEST_SOURCE"
+    echo "--------------------------------------------------------------------------------"
+    python3 -c '
+import json, subprocess, sys
+out = subprocess.check_output([sys.executable, sys.argv[1], "manifest-devices", sys.argv[2]], text=True)
+data = json.loads(out)
+for i, d in enumerate(data["devices"], 1):
+    aliases = ", ".join(d["aliases"])
+    print(f"\033[1;32m  [{i}] [OK] {d[\"display\"]}\033[0m")
+    print(f"\033[0;37m        档案: {d[\"spec\"]} | 识别代号: {aliases}\033[0m")
+' "$CORE_PY" "$MANIFEST_FILE"
+    echo "--------------------------------------------------------------------------------"
+    printf "${C_YELLOW}  [!] [不支持] 不支持伪回锁: Xiaomi 12S (sm8475/xiaomi-mayfly) —— 官方仅支持 AVB2 透传${C_RESET}\n"
+    printf "${C_YELLOW}  [!] 电池安全提示: PABL-FB 界面期间温控保护未启用，切勿无人看管停留该界面充电！${C_RESET}\n"
+    printf "${C_CYAN}================================================================================${C_RESET}\n"
+    echo ""
+}
+
+# ==============================================================================
+# 3. ADB / Fastboot 封装调用
+# ==============================================================================
+adb_run() {
+    local ser="$1"; shift
+    if [ -n "$ser" ]; then
+        "$ADB_BIN" -s "$ser" "$@"
+    else
+        "$ADB_BIN" "$@"
+    fi
+}
+
+adb_sh() {
+    local ser="$1"
+    local use_su="$2"
+    local cmd="$3"
+    if [ "$use_su" -eq 1 ]; then
+        local sq
+        sq="$(python3 -c 'import shlex,sys; print("su -c " + shlex.quote(sys.argv[1]))' "$cmd")"
+        adb_run "$ser" shell "$sq" | tr -d '\r'
+    else
+        adb_run "$ser" shell "$cmd" | tr -d '\r'
+    fi
+}
+
+fb_run() {
+    local ser="$1"; shift
+    if [ -n "$ser" ]; then
+        "$FASTBOOT_BIN" -s "$ser" "$@"
+    else
+        "$FASTBOOT_BIN" "$@"
+    fi
+}
+
+fb_getvar() {
+    local ser="$1"
+    local var="$2"
+    fb_run "$ser" getvar "$var" 2>&1 | sed -n "s/^${var}:[[:space:]]*//p" | head -n 1 | tr -d '\r'
+}
+
+# ==============================================================================
+# 4. 自动探测设备连接与机型识别（含伪装机型模块暂停警告机制）
+# ==============================================================================
+CONN_MODE=""
+CONN_SERIAL=""
+
+wait_for_device() {
+    info "正在自动探测已连接的 Android 设备（支持开机 ADB 模式 与 Fastboot 模式）..."
+    while true; do
+        local adb_out
+        adb_out="$("$ADB_BIN" devices 2>/dev/null | tail -n +2 | tr -d '\r' || true)"
+        local adb_online=()
+        local adb_unauth=0
+        local line ser st
+        while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            ser="$(printf '%s' "$line" | awk '{print $1}')"
+            st="$(printf '%s' "$line" | awk '{print $2}')"
+            if [ "$st" = "device" ]; then
+                adb_online+=("$ser")
+            elif [ "$st" = "unauthorized" ]; then
+                adb_unauth=1
+            fi
+        done <<EOF
+$adb_out
+EOF
+
+        if [ "$adb_unauth" -eq 1 ] && [ "${#adb_online[@]}" -eq 0 ]; then
+            warn "检测到未授权 ADB 设备！请在手机屏幕勾选『一律允许』并点击允许 USB 调试..."
+            sleep 2
+            continue
+        fi
+
+        if [ "${#adb_online[@]}" -gt 0 ]; then
+            if [ -n "$OPT_SERIAL" ]; then
+                CONN_SERIAL="$OPT_SERIAL"
+            elif [ "${#adb_online[@]}" -eq 1 ]; then
+                CONN_SERIAL="${adb_online[0]}"
+            else
+                warn "检测到多台 ADB 设备，请选择序号："
+                local i=1
+                for ser in "${adb_online[@]}"; do
+                    echo "  [$i] $ser"
+                    i=$((i + 1))
+                done
+                local pick
+                read -r -p "请输入序号: " pick
+                if [ "$pick" -ge 1 ] 2>/dev/null && [ "$pick" -le "${#adb_online[@]}" ] 2>/dev/null; then
+                    CONN_SERIAL="${adb_online[$((pick - 1))]}"
+                else
+                    die "无效的设备序号。"
+                fi
+            fi
+            CONN_MODE="adb"
+            ok "已连接到 ADB 设备: $CONN_SERIAL"
+            return 0
+        fi
+
+        local fb_out
+        fb_out="$("$FASTBOOT_BIN" devices 2>/dev/null | tr -d '\r' || true)"
+        local fb_online=()
+        while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            ser="$(printf '%s' "$line" | awk '{print $1}')"
+            [ -n "$ser" ] && fb_online+=("$ser")
+        done <<EOF
+$fb_out
+EOF
+
+        if [ "${#fb_online[@]}" -gt 0 ]; then
+            if [ -n "$OPT_SERIAL" ]; then
+                CONN_SERIAL="$OPT_SERIAL"
+            elif [ "${#fb_online[@]}" -eq 1 ]; then
+                CONN_SERIAL="${fb_online[0]}"
+            else
+                warn "检测到多台 Fastboot 设备，请选择序号："
+                local i=1
+                for ser in "${fb_online[@]}"; do
+                    echo "  [$i] $ser"
+                    i=$((i + 1))
+                done
+                local pick
+                read -r -p "请输入序号: " pick
+                if [ "$pick" -ge 1 ] 2>/dev/null && [ "$pick" -le "${#fb_online[@]}" ] 2>/dev/null; then
+                    CONN_SERIAL="${fb_online[$((pick - 1))]}"
+                else
+                    die "无效的设备序号。"
+                fi
+            fi
+            CONN_MODE="fastboot"
+            ok "已连接到 Fastboot 设备: $CONN_SERIAL"
+            return 0
+        fi
+
+        printf "${C_GRAY}  等待连接手机...（请开启 USB 调试连接电脑，或进入 Fastboot 模式；按 Ctrl+C 退出）${C_RESET}\n"
+        sleep 2
+    done
+}
+
+TARGET_SPEC=""
+TARGET_DISPLAY=""
+TARGET_VERSION=""
+TARGET_IMG_URL=""
+TARGET_SHA256=""
+ANDROID_SLOT_PROP=""
+
+select_device_manually() {
+    echo ""
+    printf "${C_YELLOW}【手动选择真实支持机型】请务必核对您的真实物理硬件型号：${C_RESET}\n"
+    local mjson
+    mjson="$(python3 "$CORE_PY" manifest-devices "$MANIFEST_FILE")"
+    local count
+    count="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1])["devices"]; print(len(d))' "$mjson")"
+    python3 -c '
+import json, sys
+for i, d in enumerate(json.loads(sys.argv[1])["devices"], 1):
+    print(f"\033[1;36m  [{i}] {d[\"display\"]}  ({d[\"spec\"]})\033[0m")
+' "$mjson"
+    echo "  [0] 退出脚本（安全放弃）"
+    local pick
+    read -r -p "请输入真实机型对应序号: " pick
+    if [ "$pick" = "0" ]; then
+        die "用户选择退出（未对手机做任何修改）。"
+    fi
+    if ! [ "$pick" -ge 1 ] 2>/dev/null || ! [ "$pick" -le "$count" ] 2>/dev/null; then
+        die "输入序号无效，已安全退出（未对手机做任何修改）。"
+    fi
+    local idx=$((pick - 1))
+    TARGET_SPEC="$(json_get "$mjson" "devices.$idx.spec")"
+    TARGET_DISPLAY="$(json_get "$mjson" "devices.$idx.display")"
+    TARGET_VERSION="$(json_get "$mjson" "devices.$idx.version")"
+    TARGET_IMG_URL="$(json_get "$mjson" "devices.$idx.imgUrl")"
+    TARGET_SHA256="$(json_get "$mjson" "devices.$idx.sha256")"
+
+    local short_tag="${TARGET_SPEC##*/}"
+    warn "二次安全防误操作确认：您手动选择了 $TARGET_DISPLAY"
+    if [ "$TARGET_SPEC" = "sm8750/xiaomi-warsaw" ]; then
+        warn "1. 严正确认：仅支持 REDMI K90 Ultra (warsaw / M332BF)，绝不是 REDMI K100！"
+        warn "2. 运行环境必须使用 3.0.302.0 版本的 ABL 和 XBL！"
+    fi
+    local confirm
+    read -r -p "为防止误按回车导致刷错机型变砖，请完整输入 '$short_tag' 确认继续: " confirm
+    if [ "$(to_lower "$confirm")" != "$(to_lower "$short_tag")" ]; then
+        die "机型代号确认不匹配，已安全退出（未对手机做任何修改）。"
+    fi
+    ok "已手动锁定目标机型: $TARGET_DISPLAY"
+}
+
+detect_and_guard_device() {
+    local cands=()
+    local p_dev="" p_vdev="" p_odev="" p_mod="" p_vmod="" p_bprod="" p_mkt="" p_sku="" p_plat="" p_soc="" p_vb="" p_ds=""
+    local fb_prod="" fb_slot="" fb_unl="" fb_usr="" fb_pabl=""
+
+    echo ""
+    printf "${C_CYAN}【设备识别信息】${C_RESET}\n"
+    echo "  连接模式 : $(to_upper "$CONN_MODE") | 序列号: $CONN_SERIAL"
+
+    if [ "$CONN_MODE" = "adb" ]; then
+        p_dev="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.product.device")"
+        p_vdev="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.product.vendor.device")"
+        p_odev="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.product.odm.device")"
+        p_bprod="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.build.product")"
+        p_mod="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.product.model")"
+        p_vmod="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.product.vendor.model")"
+        p_mkt="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.product.marketname")"
+        p_sku="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.boot.hardware.sku")"
+        p_plat="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.board.platform")"
+        p_soc="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.soc.model")"
+        ANDROID_SLOT_PROP="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.boot.slot_suffix")"
+        p_vb="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.boot.verifiedbootstate")"
+        p_ds="$(adb_sh "$CONN_SERIAL" 0 "getprop ro.boot.vbmeta.device_state")"
+
+        echo "  设备代号 : device=$p_dev | vendor.device=$p_vdev"
+        echo "  机型型号 : model=$p_mod | market=$p_mkt"
+        echo "  硬件平台 : platform=$p_plat | soc=$p_soc | slot=$ANDROID_SLOT_PROP"
+        echo "  启动状态 : verifiedboot=$p_vb | device_state=$p_ds"
+
+        if [ -n "$p_dev" ] && [ -n "$p_vdev" ] && [ "$(to_lower "$p_dev")" != "$(to_lower "$p_vdev")" ]; then
+            warn "检测到 ro.product.device 与 ro.product.vendor.device 不一致，疑似手机安装了机型伪装模块！"
+        fi
+        cands=("$p_vdev" "$p_odev" "$p_dev" "$p_bprod" "$p_vmod" "$p_mod" "$p_mkt" "$p_sku")
+    else
+        fb_prod="$(fb_getvar "$CONN_SERIAL" product)"
+        fb_slot="$(fb_getvar "$CONN_SERIAL" current-slot)"
+        fb_unl="$(fb_getvar "$CONN_SERIAL" unlocked)"
+        fb_usr="$(fb_getvar "$CONN_SERIAL" is-userspace)"
+        fb_pabl="$(fb_getvar "$CONN_SERIAL" pabl-fb-device)"
+        echo "  product  : $fb_prod | pabl-fb-device=$fb_pabl"
+        echo "  槽位状态 : current-slot=$fb_slot | unlocked=$fb_unl | userspace=$fb_usr"
+        cands=("$fb_pabl" "$fb_prod")
+    fi
+
+    local match_json
+    match_json="$(python3 "$CORE_PY" match-device "$MANIFEST_FILE" "${cands[@]}")"
+    local status
+    status="$(json_get "$match_json" "status")"
+
+    if [ "$status" = "SUPPORTED" ]; then
+        TARGET_SPEC="$(json_get "$match_json" "spec")"
+        TARGET_DISPLAY="$(json_get "$match_json" "display")"
+        TARGET_VERSION="$(json_get "$match_json" "version")"
+        TARGET_IMG_URL="$(json_get "$match_json" "imgUrl")"
+        TARGET_SHA256="$(json_get "$match_json" "sha256")"
+        local matched_tok
+        matched_tok="$(json_get "$match_json" "matched")"
+        ok "自动识别成功！目标机型: $TARGET_DISPLAY  [匹配特征: $matched_tok]"
+
+        # SoC 交叉 sanity check（防非 SM8750 设备装伪装模块伪装成 SM8750 机型）
+        if [ "$CONN_MODE" = "adb" ] && [[ "$TARGET_SPEC" == sm8750/* ]]; then
+            local soc_up
+            soc_up="$(to_upper "$p_soc $p_plat")"
+            if printf '%s' "$soc_up" | grep -Eq 'MT[0-9]{4}|EXYNOS|KIRIN|TENSOR|SM8450|SM8475|SM8550|SM8650'; then
+                echo ""
+                printf "${C_RED}!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!${C_RESET}\n"
+                printf "${C_RED}[严重警报] 机型名称看似匹配 %s，但底层 SoC/平台 (%s) 不符合 SM8750！${C_RESET}\n" "$TARGET_SPEC" "$soc_up"
+                printf "${C_RED}您可能安装了将其他手机伪装为该机型的模块！强行刷入必变黑砖！${C_RESET}\n"
+                printf "${C_YELLOW}如装了伪装机型等模块导致识别错误，确认自己为支持机型，可按回车继续${C_RESET}\n"
+                printf "${C_RED}（若非真实 SM8750 支持机型，请立刻关闭本窗口退出！）${C_RESET}\n"
+                printf "${C_RED}!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!${C_RESET}\n"
+                read -r -p "按回车继续手动选择真实机型，或按 Ctrl+C 退出: " _
+                select_device_manually
+                return 0
+            fi
+        fi
+
+        if [ "$TARGET_SPEC" = "sm8750/xiaomi-warsaw" ]; then
+            echo ""
+            printf "${C_YELLOW}======================= 【该机型重要专项警告】 =======================${C_RESET}\n"
+            printf "${C_YELLOW}  1. 严正确认：本机型仅支持 REDMI K90 Ultra (warsaw / M332BF)，绝不是同样代号为 warsaw 的 REDMI K100！${C_RESET}\n"
+            printf "${C_YELLOW}  2. 运行环境硬要求：必须使用 3.0.302.0 版本的 ABL 和 XBL，否则重启进入 NO_AVB 会失败/反复重启。${C_RESET}\n"
+            printf "${C_YELLOW}======================================================================${C_RESET}\n"
+            local ans
+            read -r -p "请确认你完全符合上述要求（输入 yes 继续，其他任意输入退出）: " ans
+            if [ "$(to_lower "$ans")" != "yes" ]; then
+                die "用户未确认该机型专项前置要求，已安全中止（未对手机做任何修改）。"
+            fi
+        fi
+        return 0
+    fi
+
+    # 不支持或仅 AVB2 透传（mayfly）-> 立即告警并暂停，附带伪装机型模块提示
+    echo ""
+    printf "${C_RED}################################################################################${C_RESET}\n"
+    if [ "$status" = "NON_NOAVB" ]; then
+        printf "${C_RED}[!] 严重警告：识别到设备为 Xiaomi 12S (sm8475/xiaomi-mayfly)！${C_RESET}\n"
+        printf "${C_RED}[!] 原作者官方明确该机型不支持 NO_AVB 伪回锁（仅支持 AVB2 透传参考实现）！${C_RESET}\n"
+        printf "${C_RED}[!] 强行对此机型执行 NO_AVB 分区改名会导致无法开机/变砖！${C_RESET}\n"
+    else
+        printf "${C_RED}[!] 严重警告：当前设备不在支持机型列表中！${C_RESET}\n"
+        printf "${C_RED}[!] 识别到的特征: %s${C_RESET}\n" "${cands[*]}"
+        printf "${C_RED}[!] 非支持机型强行刷入不同机型的 UEFI 固件极易导致设备黑砖！${C_RESET}\n"
+    fi
+    echo ""
+    printf "${C_YELLOW}>>> 如装了伪装机型等模块导致识别错误，确认自己为支持机型，可按回车继续 <<<${C_RESET}\n"
+    printf "${C_RED}>>> 如果您的设备不在上方支持列表中，请立即按 Ctrl+C 或关闭本窗口退出！ <<<${C_RESET}\n"
+    printf "${C_RED}################################################################################${C_RESET}\n"
+    echo ""
+    read -r -p "确认自己为支持机型请按回车继续（非支持机型请直接关闭窗口）..." _
+    select_device_manually
+}
+
+# ==============================================================================
+write_rescue_guide() {
+    local bak_dir="$1"
+    local slot="$2"
+    local disp="$3"
+    local slot_up
+    slot_up="$(to_upper "$slot")"
+    cat > "$bak_dir/失败救援指南.txt" <<EOF
+================================================================================
+PABL-FB 自动化伪回锁 —— 失败排障与救砖指南（请妥善保管本备份文件夹！）
+================================================================================
+原作者: coolapk@WASD_Destroy (https://github.com/WASDDestroy/post-abl-fastboot)
+二改及封装自动化脚本: coolapk@許憶 (https://github.com/xuyi726/pabl-fb-auto-relock)
+目标机型: $disp
+活动槽位: _$slot
+备份目录: $bak_dir
+
+一、手机分区是否被修改？
+  1. 在「体检 / 备份 / 下载 / 校验 / 打包」阶段报错 => 手机分区一字节未改，100% 安全。
+  2. 写盘回读失败并显示「自动回滚成功」 => 已自动还原原厂镜像，安全。
+  3. 刷入完成重启后出现黄色报错 / 寄存器转储 / 反复重启 => 请看下方恢复命令！
+
+二、重启后遇到黄色报错 / 反复重启怎么救回？
+  1. 先长按「电源键 + 音量下」10~15 秒强制重启试一次（排除偶发竞态）。
+  2. 若持续报错，通常是当前系统版本 ABL/XBL 不支持 NO_AVB（如 K90 Ultra 必须用 3.0.302.0）。
+  3. 手机长按「音量下」进入原厂 Fastboot，执行以下两条命令立即无损恢复原厂（*顺序严禁颠倒*）：
+
+     "$FASTBOOT_BIN" flash partition:4 "$bak_dir/gpt_staged/Stock_GPT_both4_${slot_up}.bin"
+     "$FASTBOOT_BIN" flash boot_${slot} "$bak_dir/partitions_live/boot_${slot}.img"
+     "$FASTBOOT_BIN" reboot
+
+三、已在 PABL-FB 界面想退回原厂（撤回伪回锁）：
+     bash "$SCRIPT_DIR/mac一键伪回锁.sh" --restore
+  或在 PABL-FB 界面手动执行：
+     "$FASTBOOT_BIN" flash partition:4 "$bak_dir/gpt_staged/Stock_GPT_both4_${slot_up}.bin"
+     "$FASTBOOT_BIN" flash raw_boot_${slot} "$bak_dir/partitions_live/boot_${slot}.img"
+     "$FASTBOOT_BIN" reboot
+
+四、开机后手动进 PABL-FB 菜单按键：
+  - 小米机型：同时按住 音量上 + 音量下
+  - 联想机型：按住 音量下
+
+五、安全红线：
+  - 未恢复原厂 GPT4（含 vbmeta_a）与原厂签名 boot 前，严禁执行 fastboot oem lock 真回锁！
+  - 切勿无人看管长期停留在 PABL-FB 界面充电！
+EOF
+}
+
+# ==============================================================================
+# 5. ADB Root 底层读写原语
+# ==============================================================================
+USE_SU=0
+
+detect_adb_root() {
+    local id0 id_su
+    id0="$(adb_sh "$CONN_SERIAL" 0 "id -u" 2>/dev/null | tr -d '[:space:]')"
+    if [ "$id0" = "0" ]; then
+        USE_SU=0
+        ok "Root 权限验证通过（模式: adbd root）"
+        return 0
+    fi
+    id_su="$(adb_sh "$CONN_SERIAL" 1 "id -u" 2>/dev/null | tr -d '[:space:]')"
+    if [ "$id_su" = "0" ]; then
+        USE_SU=1
+        ok "Root 权限验证通过（模式: su -c）"
+        return 0
+    fi
+    die "未获取到设备 Root 权限 (shell uid=${id0:-?}, su uid=${id_su:-?})。请在 Root 管理器授予 Shell 权限后重试，或进入 Fastboot 模式运行。"
+}
+
+adb_preflight_checks() {
+    info "执行刷前安全体检（电量 / OTA 状态 / 临时空间）..."
+    local lvl
+    lvl="$(adb_sh "$CONN_SERIAL" "$USE_SU" "dumpsys battery 2>/dev/null | sed -n 's/.*level:[[:space:]]*//p' | head -n 1" | tr -d '[:space:]')"
+    if [ -n "$lvl" ] && [ "$lvl" -eq "$lvl" ] 2>/dev/null; then
+        info "当前电池电量: ${lvl}%"
+        if [ "$lvl" -lt 20 ]; then
+            die "当前电量仅 ${lvl}%（低于 20% 安全红线）！请先充电至 20% 以上再执行。"
+        fi
+    fi
+
+    local ota_chk
+    ota_chk="$(adb_sh "$CONN_SERIAL" "$USE_SU" 'cur=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null); comp=$(cat /data/misc/update_engine/prefs/update-completed-on-boot-id 2>/dev/null); if [ -n "$cur" ] && [ "$cur" = "$comp" ]; then echo PENDING_REBOOT; fi; if [ -x /data/adb/modules/pabl_ota_bridge/bin/pabld ]; then /data/adb/modules/pabl_ota_bridge/bin/pabld ota-check >/dev/null 2>&1; [ $? -eq 2 ] && echo PABLD_BUSY; fi')"
+    if printf '%s' "$ota_chk" | grep -Eq 'PENDING_REBOOT|PABLD_BUSY'; then
+        die "检测到系统有正在进行或待重启生效的 OTA 更新！请先重启手机完成更新后再执行。"
+    fi
+
+    local avail_kb
+    avail_kb="$(adb_sh "$CONN_SERIAL" "$USE_SU" "df -k /data/local/tmp 2>/dev/null | tail -n 1 | awk '{print \$4}'" | tr -d '[:space:]')"
+    if [ -n "$avail_kb" ] && [ "$avail_kb" -eq "$avail_kb" ] 2>/dev/null; then
+        local avail_mb=$((avail_kb / 1024))
+        info "手机 /data/local/tmp 可用空间: ${avail_mb} MiB"
+        if [ "$avail_mb" -lt 256 ]; then
+            die "手机 /data/local/tmp 可用空间仅 ${avail_mb} MiB（至少需要 256 MiB），请清理后重试。"
+        fi
+    fi
+    ok "刷前安全体检全部通过！"
+}
+
+LUN4_DISK=""
+LUN4_SS=4096
+LUN4_SECTORS=0
+
+discover_lun4_disk() {
+    local p out
+    LUN4_DISK=""
+    for p in boot_a abl_a uefi_a vbmeta_b boot_b abl_b vbmeta_a xbmeta_a; do
+        out="$(adb_sh "$CONN_SERIAL" "$USE_SU" "if [ -e /dev/block/by-name/$p ]; then readlink -f /dev/block/by-name/$p; fi" | tr -d '[:space:]')"
+        if printf '%s' "$out" | grep -Eq '^/dev/block/(sd[a-z]+|vd[a-z]+)[0-9]+$'; then
+            LUN4_DISK="$(printf '%s' "$out" | sed -E 's/[0-9]+$//')"
+            break
+        elif printf '%s' "$out" | grep -Eq '^/dev/block/(mmcblk|nvme[0-9]+n)[0-9]+p[0-9]+$'; then
+            LUN4_DISK="$(printf '%s' "$out" | sed -E 's/p[0-9]+$//')"
+            break
+        fi
+    done
+    [ -n "$LUN4_DISK" ] || die "无法自动探测 LUN4 整盘块设备节点。"
+
+    local dname geom ss bytes sz512
+    dname="$(basename "$LUN4_DISK")"
+    geom="$(adb_sh "$CONN_SERIAL" "$USE_SU" "test -b '$LUN4_DISK' || exit 2; ss=\$(blockdev --getss '$LUN4_DISK' 2>/dev/null || cat /sys/block/$dname/queue/logical_block_size 2>/dev/null); bytes=\$(blockdev --getsize64 '$LUN4_DISK' 2>/dev/null || true); sz512=\$(cat /sys/block/$dname/size 2>/dev/null || true); printf 'ss=%s\nbytes=%s\nsz512=%s\n' \"\$ss\" \"\$bytes\" \"\$sz512\"")"
+    ss="$(printf '%s\n' "$geom" | sed -n 's/^ss=//p')"
+    bytes="$(printf '%s\n' "$geom" | sed -n 's/^bytes=//p')"
+    sz512="$(printf '%s\n' "$geom" | sed -n 's/^sz512=//p')"
+    if [ "$ss" != "4096" ] && [ "$ss" != "512" ]; then
+        die "不支持的 LUN4 扇区大小: $ss"
+    fi
+    if [ -z "$bytes" ] && [ -n "$sz512" ]; then
+        bytes=$((sz512 * 512))
+    fi
+    [ -n "$bytes" ] && [ "$bytes" -gt 0 ] || die "无效的 LUN4 磁盘容量: $bytes"
+    LUN4_SS="$ss"
+    LUN4_SECTORS=$((bytes / ss))
+    ok "LUN4 节点: $LUN4_DISK (扇区=${LUN4_SS}B, 总扇区=$LUN4_SECTORS)"
+}
+
+resolve_part_block() {
+    local pname="$1"
+    adb_sh "$CONN_SERIAL" "$USE_SU" "p=\$(readlink -f '/dev/block/by-name/$pname' 2>/dev/null) || exit 2; test -b \"\$p\" || exit 3; sz=\$(blockdev --getsize64 \"\$p\" 2>/dev/null) || exit 4; printf '%s|%s\n' \"\$p\" \"\$sz\"" 2>/dev/null | head -n 1
+}
+
+pull_block_range() {
+    local bpath="$1" bs="$2" skip="$3" count="$4" dest="$5"
+    local rtmp="/data/local/tmp/pabl_rd_$$_${RANDOM}.bin"
+    local exp=$((bs * count))
+    adb_sh "$CONN_SERIAL" "$USE_SU" "dd if='$bpath' of='$rtmp' bs=$bs skip=$skip count=$count 2>/dev/null && chmod 0644 '$rtmp'" >/dev/null || {
+        adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
+        die "读取块设备失败: $bpath"
+    }
+    adb_run "$CONN_SERIAL" pull "$rtmp" "$dest" >/dev/null || {
+        adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
+        die "拉取块数据失败: $bpath"
+    }
+    adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
+    local got_sz
+    got_sz="$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$dest")"
+    [ "$got_sz" -eq "$exp" ] || die "块读取尺寸不匹配: 实际=$got_sz, 期望=$exp"
+}
+
+backup_full_partition() {
+    local pname="$1" bpath="$2" pbytes="$3" outdir="$4"
+    local dest="$outdir/${pname}.img"
+    local rtmp="/data/local/tmp/pabl_bak_${pname}_$$.bin"
+    adb_sh "$CONN_SERIAL" "$USE_SU" "dd if='$bpath' of='$rtmp' bs=4096 2>/dev/null && chmod 0644 '$rtmp'" >/dev/null || {
+        adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
+        return 1
+    }
+    adb_run "$CONN_SERIAL" pull "$rtmp" "$dest" >/dev/null || {
+        adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
+        return 1
+    }
+    adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
+    local got_sz
+    got_sz="$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$dest")"
+    [ "$got_sz" -eq "$pbytes" ] || return 1
+    return 0
+}
+
+extract_live_gpt() {
+    local outdir="$1"
+    mkdir -p "$outdir"
+    local probe="$outdir/.gpt_probe.tmp"
+    local main_f="$outdir/gpt_main4.bin"
+    local bak_f="$outdir/gpt_backup4.bin"
+
+    pull_block_range "$LUN4_DISK" "$LUN4_SS" 0 2 "$probe"
+    local hj
+    hj="$(python3 "$CORE_PY" parse-gpt-header "$probe" --sector-size "$LUN4_SS")"
+    [ "$(json_get "$hj" "ok")" = "true" ] || die "解析主 GPT 头失败: $(json_get "$hj" "error")"
+    local main_secs bak_lba
+    main_secs="$(json_get "$hj" "main_sectors")"
+    bak_lba="$(json_get "$hj" "backup_lba")"
+
+    pull_block_range "$LUN4_DISK" "$LUN4_SS" 0 "$main_secs" "$main_f"
+    pull_block_range "$LUN4_DISK" "$LUN4_SS" "$bak_lba" 1 "$probe"
+    local bhj
+    bhj="$(python3 "$CORE_PY" parse-gpt-header "$probe" --sector-size "$LUN4_SS" --backup)"
+    [ "$(json_get "$bhj" "ok")" = "true" ] || die "解析备 GPT 头失败: $(json_get "$bhj" "error")"
+    local bak_arr_lba bak_secs
+    bak_arr_lba="$(json_get "$bhj" "part_entry_lba")"
+    bak_secs=$((bak_lba - bak_arr_lba + 1))
+
+    pull_block_range "$LUN4_DISK" "$LUN4_SS" "$bak_arr_lba" "$bak_secs" "$bak_f"
+    rm -f "$probe"
+}
+
+readback_sha256() {
+    local bpath="$1" nbytes="$2" bs="$3" skip_secs="$4"
+    local cmd
+    if [ $((nbytes % bs)) -eq 0 ]; then
+        local cnt=$((nbytes / bs))
+        if [ "$skip_secs" -gt 0 ]; then
+            cmd="dd if='$bpath' bs=$bs skip=$skip_secs count=$cnt 2>/dev/null | sha256sum | tr -s ' \t' ' ' | cut -d' ' -f1"
+        else
+            cmd="dd if='$bpath' bs=$bs count=$cnt 2>/dev/null | sha256sum | tr -s ' \t' ' ' | cut -d' ' -f1"
+        fi
+    else
+        cmd="head -c $nbytes '$bpath' 2>/dev/null | sha256sum | tr -s ' \t' ' ' | cut -d' ' -f1"
+    fi
+    adb_sh "$CONN_SERIAL" "$USE_SU" "$cmd" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'
+}
+
+write_block_verified() {
+    local local_f="$1" bpath="$2" bs="$3" seek_secs="$4" exp_sha="$5"
+    local sz
+    sz="$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$local_f")"
+    local rtmp="/data/local/tmp/pabl_wr_$$_${RANDOM}.bin"
+    adb_run "$CONN_SERIAL" push "$local_f" "$rtmp" >/dev/null || return 1
+
+    local bname pname
+    bname="$(basename "$bpath")"
+    pname="$(printf '%s' "$bname" | sed -E 's/p?[0-9]+$//')"
+    adb_sh "$CONN_SERIAL" "$USE_SU" "for p in /sys/block/$bname/force_ro /sys/class/block/$bname/force_ro /sys/block/$pname/force_ro /sys/class/block/$pname/force_ro; do [ -e \"\$p\" ] && echo 0 > \"\$p\" 2>/dev/null || true; done; blockdev --setrw '$bpath' 2>/dev/null || true" >/dev/null 2>&1 || true
+
+    if ! adb_sh "$CONN_SERIAL" "$USE_SU" "dd if='$rtmp' of='$bpath' bs=$bs seek=$seek_secs conv=fsync 2>/dev/null && sync" >/dev/null; then
+        adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
+        return 1
+    fi
+    adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
+
+    local got_sha
+    got_sha="$(readback_sha256 "$bpath" "$sz" "$bs" "$seek_secs")"
+    if [ "$got_sha" != "$(to_lower "$exp_sha")" ]; then
+        err "回读 SHA-256 不一致 ($bpath, seek=$seek_secs): 实际=$got_sha, 期望=$exp_sha"
+        return 1
+    fi
+    return 0
+}
+
+# ==============================================================================
+# 6. 模式 A：ADB Root 全自动一键伪回锁
+# ==============================================================================
+run_adb_auto_relock() {
+    detect_adb_root
+    adb_preflight_checks
+
+    local ts short_dev bak_dir gpt_live gpt_staged part_bak work_dir
+    ts="$(date '+%Y%m%d_%H%M%S')"
+    short_dev="${TARGET_SPEC##*/}"
+    bak_dir="$BACKUPS_ROOT/${short_dev}_${CONN_SERIAL}_${ts}"
+    gpt_live="$bak_dir/gpt_live"
+    gpt_staged="$bak_dir/gpt_staged"
+    part_bak="$bak_dir/partitions_live"
+    work_dir="$bak_dir/work"
+    mkdir -p "$gpt_live" "$gpt_staged" "$part_bak" "$work_dir"
+
+    CURRENT_BACKUP_DIR="$bak_dir"
+    LOG_FILE="$bak_dir/run.log"
+    log_line "Start ADB Auto-Relock for $TARGET_SPEC on $CONN_SERIAL"
+
+    info "步骤 [1/7] 正在探测 LUN4 块设备并读取实时主/备 GPT4..."
+    discover_lun4_disk
+    extract_live_gpt "$gpt_live"
+
+    local gpt_json
+    gpt_json="$(python3 "$CORE_PY" process-live-gpt --main "$gpt_live/gpt_main4.bin" --backup "$gpt_live/gpt_backup4.bin" --out-dir "$gpt_staged" --mode noavb-rename)"
+    [ "$(json_get "$gpt_json" "ok")" = "true" ] || die "$(json_get "$gpt_json" "error")"
+
+    local live_slot live_layout target_layout gpt_changed gpt_renamed bak_pe_lba
+    live_slot="$(json_get "$gpt_json" "active_slot")"
+    live_layout="$(json_get "$gpt_json" "live_layout")"
+    target_layout="$(json_get "$gpt_json" "target_layout")"
+    gpt_changed="$(json_get "$gpt_json" "changed")"
+    gpt_renamed="$(json_get "$gpt_json" "renamed_summary")"
+    bak_pe_lba="$(json_get "$gpt_json" "backup_part_entry_lba")"
+
+    if [ -n "$ANDROID_SLOT_PROP" ] && [ "${ANDROID_SLOT_PROP#_}" != "$live_slot" ]; then
+        die "严重冲突：Android 当前槽位 ($ANDROID_SLOT_PROP) 与 LUN4 GPT 活动槽位 (_$live_slot) 不一致！请先重启同步槽位。"
+    fi
+    ok "LUN4 GPT 自检通过！当前布局=$live_layout, 活动槽位=_$live_slot"
+
+    write_rescue_guide "$bak_dir" "$live_slot" "$TARGET_DISPLAY"
+    info "已生成专属救援文档: $bak_dir/失败救援指南.txt"
+
+    info "步骤 [2/7] 正在完整备份关键分区至本地安全目录..."
+    local boot_info boot_blk boot_bytes
+    boot_info="$(resolve_part_block "boot_${live_slot}")"
+    [ -n "$boot_info" ] || die "无法定位当前活动槽位分区 boot_${live_slot}。"
+    boot_blk="${boot_info%%|*}"
+    boot_bytes="${boot_info##*|}"
+
+    backup_full_partition "boot_${live_slot}" "$boot_blk" "$boot_bytes" "$part_bak" || die "备份 boot_${live_slot} 失败！"
+    local boot_bak_file="$part_bak/boot_${live_slot}.img"
+    local boot_bak_sha
+    boot_bak_sha="$(python3 "$CORE_PY" sha256 "$boot_bak_file")"
+    ok "已备份 boot_${live_slot} ($((boot_bytes / 1048576)) MiB, sha256=${boot_bak_sha:0:16}...)"
+
+    local ep epi ep_blk ep_sz
+    for ep in vbmeta_a xbmeta_a vbmeta_b "init_boot_${live_slot}" "abl_${live_slot}" "xbl_${live_slot}"; do
+        epi="$(resolve_part_block "$ep" || true)"
+        if [ -n "$epi" ]; then
+            ep_blk="${epi%%|*}"
+            ep_sz="${epi##*|}"
+            if backup_full_partition "$ep" "$ep_blk" "$ep_sz" "$part_bak"; then
+                info "  已附带备份 $ep"
+            fi
+        fi
+    done
+
+    python3 -c '
+import json, sys, datetime
+obj = {
+    "created_at": datetime.datetime.now().isoformat(),
+    "device_spec": sys.argv[1],
+    "device_name": sys.argv[2],
+    "serial": sys.argv[3],
+    "active_slot": sys.argv[4],
+    "lun4_disk": sys.argv[5],
+    "sector_size": int(sys.argv[6]),
+    "live_layout": sys.argv[7],
+    "backup_lba": int(sys.argv[8]),
+}
+open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+' "$TARGET_SPEC" "$TARGET_DISPLAY" "$CONN_SERIAL" "$live_slot" "$LUN4_DISK" "$LUN4_SS" "$live_layout" "$bak_pe_lba" "$bak_dir/backup_manifest.json"
+
+    local insp_json is_pabl front_dev has_pabt
+    insp_json="$(python3 "$CORE_PY" inspect-boot "$boot_bak_file")"
+    [ "$(json_get "$insp_json" "ok")" = "true" ] || die "解析本机 boot_${live_slot} 失败: $(json_get "$insp_json" "error")"
+    is_pabl="$(json_get "$insp_json" "is_pabl_front")"
+    front_dev="$(json_get "$insp_json" "front_device_spec")"
+    has_pabt="$(json_get "$insp_json" "has_valid_pabt")"
+    ok "当前 boot_${live_slot} 状态: $(json_get "$insp_json" "summary")"
+
+    if [ "$is_pabl" = "true" ]; then
+        if [ "$(to_lower "$front_dev")" != "$(to_lower "$TARGET_SPEC")" ]; then
+            die "当前槽位已安装 PABL-FB 标识 ($front_dev) 与目标设备 ($TARGET_SPEC) 不一致，已阻断！"
+        fi
+        if [ "$live_layout" = "noavb-rename" ]; then
+            echo ""
+            warn "检测到您的设备已完成 NO_AVB 伪回锁（已装 PABL-FB 且 GPT 已为 noavb-rename）！"
+            echo "  [1] 更新/重刷最新官方 PABL-FB 前段固件（保留现有尾随内核）"
+            echo "  [2] 转为执行【一键还原原厂（撤回伪回锁）】"
+            echo "  [0] 退出"
+            local ch
+            read -r -p "请选择 [默认 1]: " ch
+            [ "$ch" = "0" ] && return 0
+            if [ "$ch" = "2" ]; then
+                run_restore_stock
+                return 0
+            fi
+        fi
+    fi
+
+    info "步骤 [3/7] 正在从原作者官方 GitHub Release 获取最新固件 ($TARGET_VERSION)..."
+    local img_name pabl_local
+    img_name="$(basename "$TARGET_IMG_URL")"
+    pabl_local="$DOWNLOAD_DIR/$img_name"
+    if ! download_with_fallback "$TARGET_IMG_URL" "$pabl_local" "$TARGET_SHA256"; then
+        warn "自动下载失败！如本地已下载官方 $img_name，可拖入路径（留空退出）："
+        local mpath
+        read -r -p "本地固件路径: " mpath
+        mpath="${mpath%\"}"; mpath="${mpath#\"}"; mpath="${mpath%\'}"; mpath="${mpath#\'}"
+        [ -n "$mpath" ] && [ -f "$mpath" ] || die "未获取到官方 PABL-FB 固件，已安全退出。"
+        pabl_local="$mpath"
+    fi
+
+    local val_json
+    val_json="$(python3 "$CORE_PY" validate-pabl "$pabl_local" --expected-device "$TARGET_SPEC" --expected-sha256 "$TARGET_SHA256")"
+    [ "$(json_get "$val_json" "ok")" = "true" ] || die "官方固件校验未通过: $(json_get "$val_json" "error")"
+    ok "PABL-FB 固件三重校验全部通过！(SHA-256 [OK] | UEFI ARMd/_FVH [OK] | pabl_fb.device=$(json_get "$val_json" "device_spec") [OK])"
+
+    local zip_url ota_local=""
+    zip_url="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("zipUrl",""))' "$MANIFEST_FILE")"
+    if [ -n "$zip_url" ]; then
+        local ota_target="$DOWNLOAD_DIR/pabl_ota_bridge_${TARGET_VERSION}.zip"
+        if download_with_fallback "$zip_url" "$ota_target"; then
+            ota_local="$ota_target"
+        else
+            warn "pabl_ota_bridge.zip 下载失败（不影响本次刷入，开机后可自行下载安装）。"
+        fi
+    fi
+
+    info "步骤 [4/7] 正在构建并验证目标 boot_${live_slot} 镜像..."
+    local packed_boot="$work_dir/boot_${live_slot}_packed.img"
+    local pack_json
+    if [ "$is_pabl" = "true" ] && [ "$has_pabt" = "true" ]; then
+        pack_json="$(python3 "$CORE_PY" update-front --current "$boot_bak_file" --pabl "$pabl_local" --out "$packed_boot")"
+    else
+        pack_json="$(python3 "$CORE_PY" pack-trailing --pabl "$pabl_local" --stock "$boot_bak_file" --out "$packed_boot" --target-bytes "$boot_bytes")"
+        if [ "$(json_get "$pack_json" "ok")" != "true" ] && [ "$(json_get "$pack_json" "error")" = "NON_AVB_BOOT" ]; then
+            warn "当前 boot_${live_slot} 不含官方 AVBf 签名尾（可能是第三方 GKI 内核），推荐使用原厂 boot 以保证最佳兼容性。"
+            local yn
+            read -r -p "是否仍以标准尾随模式封装当前内核继续？(y/n): " yn
+            [ "$(to_lower "$yn")" = "y" ] || die "用户取消封装非 AVB 内核，已安全退出。"
+            pack_json="$(python3 "$CORE_PY" pack-trailing --pabl "$pabl_local" --stock "$boot_bak_file" --out "$packed_boot" --target-bytes "$boot_bytes" --allow-non-avb)"
+        fi
+    fi
+    [ "$(json_get "$pack_json" "ok")" = "true" ] || die "尾随内核镜像构建失败: $(json_get "$pack_json" "error")"
+
+    local packed_sha recon_sha mode_used
+    packed_sha="$(json_get "$pack_json" "output_sha256")"
+    recon_sha="$(json_get "$pack_json" "reconstructed_sha256")"
+    mode_used="$(json_get "$pack_json" "mode_used")"
+    ok "目标 boot_${live_slot} 构建并自检通过！模式: $mode_used"
+    if [ -n "$recon_sha" ]; then
+        ok "无损回溯重建证明: 重建原厂 SHA-256 == 备份原厂 SHA-256 (${recon_sha:0:16}...) 100% 一致！"
+    fi
+
+    echo ""
+    printf "${C_CYAN}========================= 【即将写入计划摘要】 =========================${C_RESET}\n"
+    echo "  目标设备 : $TARGET_DISPLAY ($CONN_SERIAL)"
+    echo "  活动槽位 : _$live_slot"
+    echo "  1) boot_${live_slot} ($boot_blk) <- PABL-FB + 无损尾随内核 (${packed_sha:0:16}...)"
+    if [ "$gpt_changed" = "true" ]; then
+        echo "  2) LUN4 GPT ($LUN4_DISK) : $live_layout -> $target_layout ($gpt_renamed)"
+    else
+        echo "  2) LUN4 GPT ($LUN4_DISK) : 已是 $live_layout，无需改写"
+    fi
+    echo "  原厂备份 : $bak_dir"
+    printf "${C_CYAN}========================================================================${C_RESET}\n"
+
+    if [ "$OPT_DRY_RUN" -eq 1 ]; then
+        ok "[DryRun 模拟演练模式] 所有校验与镜像生成已完成，未向手机写入任何字节！"
+        return 0
+    fi
+
+    warn "3 秒后自动开始原子写盘（全程请勿拔线！按 Ctrl+C 可立即取消）..."
+    sleep 1; echo "  倒计时: 2 ..."; sleep 1; echo "  倒计时: 1 ..."; sleep 1
+
+    info "步骤 [5/7] 正在写入 boot_${live_slot} 并执行全量回读 SHA-256 校验..."
+    DEVICE_MODIFIED=1
+    if ! write_block_verified "$packed_boot" "$boot_blk" 4096 0 "$packed_sha"; then
+        warn "boot_${live_slot} 写入/回读失败！此时 LUN4 GPT 一字节未动，正在自动回滚还原原厂 boot..."
+        if write_block_verified "$boot_bak_file" "$boot_blk" 4096 0 "$boot_bak_sha"; then
+            DEVICE_MODIFIED=0
+            ok "自动回滚成功！原厂 boot_${live_slot} 已 100% 还原。"
+        else
+            err "自动回滚失败！请立即参考 $bak_dir/失败救援指南.txt 救援！"
+        fi
+        die "boot_${live_slot} 写入异常已中止。"
+    fi
+    ok "boot_${live_slot} 写盘及全量回读 SHA-256 校验 100% 通过！"
+
+    if [ "$gpt_changed" = "true" ]; then
+        info "步骤 [6/7] 正在写入零空洞更名 LUN4 GPT（先备表、后主表，逐表回读校验）..."
+        local p_tgt b_tgt p_sha b_sha bak_orig_sha main_orig_sha
+        p_tgt="$(json_get "$gpt_json" "primary_target_path")"
+        b_tgt="$(json_get "$gpt_json" "backup_target_path")"
+        p_sha="$(json_get "$gpt_json" "primary_target_sha256")"
+        b_sha="$(json_get "$gpt_json" "backup_target_sha256")"
+        bak_orig_sha="$(python3 "$CORE_PY" sha256 "$gpt_live/gpt_backup4.bin")"
+        main_orig_sha="$(python3 "$CORE_PY" sha256 "$gpt_live/gpt_main4.bin")"
+
+        if ! write_block_verified "$b_tgt" "$LUN4_DISK" "$LUN4_SS" "$bak_pe_lba" "$b_sha" || \
+           ! write_block_verified "$p_tgt" "$LUN4_DISK" "$LUN4_SS" 0 "$p_sha"; then
+            warn "LUN4 GPT 写入/回读失败！正在执行紧急自动回滚..."
+            if write_block_verified "$gpt_live/gpt_backup4.bin" "$LUN4_DISK" "$LUN4_SS" "$bak_pe_lba" "$bak_orig_sha" && \
+               write_block_verified "$gpt_live/gpt_main4.bin" "$LUN4_DISK" "$LUN4_SS" 0 "$main_orig_sha" && \
+               write_block_verified "$boot_bak_file" "$boot_blk" 4096 0 "$boot_bak_sha"; then
+                DEVICE_MODIFIED=0
+                ok "紧急自动回滚 100% 成功！手机已恢复原始状态。"
+            else
+                err "紧急回滚未能完全成功！请立即查看 $bak_dir/失败救援指南.txt！"
+            fi
+            die "LUN4 GPT 写入异常已中止。"
+        fi
+        ok "LUN4 主/备 GPT 写盘及回读校验全部通过！"
+    else
+        info "步骤 [6/7] LUN4 GPT 已是零空洞更名布局，跳过写入。"
+    fi
+
+    info "步骤 [7/7] 推送配套 OTA Bridge 模块到手机..."
+    if [ -n "$ota_local" ] && [ -f "$ota_local" ]; then
+        if adb_run "$CONN_SERIAL" push "$ota_local" "/sdcard/Download/pabl_ota_bridge.zip" >/dev/null 2>&1; then
+            ok "已推送至手机: /sdcard/Download/pabl_ota_bridge.zip"
+        else
+            warn "推送 pabl_ota_bridge.zip 失败（可开机后手动拷贝）。"
+        fi
+    fi
+
+    echo ""
+    printf "${C_GREEN}================================================================================${C_RESET}\n"
+    printf "${C_GREEN}伪回锁刷入全部完成，且所有分区均已通过全量回读 SHA-256 校验！${C_RESET}\n"
+    printf "${C_GREEN}================================================================================${C_RESET}\n"
+    echo "【接下来只需 3 步即可进入伪回锁 Android 系统】"
+    echo "  1. 重启后手机将首次进入 PABL-FB 界面，并弹出原作者的非商业许可协议（等待 10 秒后按电源键同意）。"
+    echo "  2. 本脚本已为你打包好【无损尾随原厂内核】，无需再手动刷 kernel_boot！"
+    echo "     在 PABL-FB 主界面进入『PABL 设置』-> 将『默认启动系统 (Primary Boot OS)』"
+    echo "     切换为『Android (Trailing Boot)』，再返回选中『START』即可正常开机！"
+    echo "  3. 进入 Android 后，在 KernelSU / SukiSU / APatch 安装手机里的"
+    echo "     /sdcard/Download/pabl_ota_bridge.zip 官方 OTA Bridge 模块，以支持后续 OTA！"
+    echo ""
+    printf "${C_YELLOW}  [重要] 完整原厂备份与救砖指南: %s${C_RESET}\n" "$bak_dir"
+    printf "${C_GREEN}================================================================================${C_RESET}\n"
+    echo ""
+
+    local rb
+    read -r -p "是否现在自动重启手机进入 PABL-FB？(输入 y 立即重启，其他跳过): " rb
+    if [ "$(to_lower "$rb")" = "y" ]; then
+        adb_run "$CONN_SERIAL" reboot >/dev/null 2>&1 || true
+        ok "已发送重启指令！"
+    fi
+}
+
+# ==============================================================================
+# 7. 模式 B：Fastboot 模式辅助刷入
+# ==============================================================================
+run_fastboot_auto_relock() {
+    local fb_usr fb_pabl fb_slot fb_unl
+    fb_usr="$(fb_getvar "$CONN_SERIAL" is-userspace)"
+    if [ "$(to_lower "$fb_usr")" = "yes" ]; then
+        warn "检测到设备正处于 userspace fastbootd 模式，无法安全刷写底层 GPT4/boot！"
+        local yn
+        read -r -p "是否自动执行 fastboot reboot bootloader 重启至底层 Fastboot？(y/n): " yn
+        if [ "$(to_lower "$yn")" = "y" ]; then
+            fb_run "$CONN_SERIAL" reboot bootloader
+            info "已重启至 Bootloader，请等待几秒后重新运行本脚本。"
+        fi
+        return 0
+    fi
+
+    fb_pabl="$(fb_getvar "$CONN_SERIAL" pabl-fb-device)"
+    fb_slot="$(to_lower "$(fb_getvar "$CONN_SERIAL" current-slot)")"
+    fb_slot="${fb_slot#_}"
+    [ "$fb_slot" = "a" ] || [ "$fb_slot" = "b" ] || fb_slot="a"
+
+    local img_name pabl_local
+    img_name="$(basename "$TARGET_IMG_URL")"
+    pabl_local="$DOWNLOAD_DIR/$img_name"
+    download_with_fallback "$TARGET_IMG_URL" "$pabl_local" "$TARGET_SHA256" || die "无法下载官方 PABL-FB 固件。"
+    local val_json
+    val_json="$(python3 "$CORE_PY" validate-pabl "$pabl_local" --expected-device "$TARGET_SPEC" --expected-sha256 "$TARGET_SHA256")"
+    [ "$(json_get "$val_json" "ok")" = "true" ] || die "官方固件校验失败: $(json_get "$val_json" "error")"
+    ok "官方 PABL-FB 固件三重校验通过！"
+
+    if [ -n "$fb_pabl" ]; then
+        ok "检测到设备已处于 PABL-FB Fastboot 模式！"
+        echo "  [1] 无损更新前段 PABL-FB 固件（保留尾随内核）"
+        echo "  [2] 刷入尾随内核 kernel_boot 并设置默认启动 Android"
+        echo "  [3] 将默认启动系统设为 Android"
+        echo "  [4] 一键还原原厂（撤回伪回锁）"
+        local ch
+        read -r -p "请选择操作: " ch
+        case "$ch" in
+            1) fb_run "$CONN_SERIAL" flash pabl_fb "$pabl_local" && ok "更新成功！" ;;
+            2)
+                local kp
+                read -r -p "请拖入本机原厂 boot.img 路径: " kp
+                kp="${kp%\"}"; kp="${kp#\"}"; kp="${kp%\'}"; kp="${kp#\'}"
+                [ -f "$kp" ] || die "文件不存在: $kp"
+                fb_run "$CONN_SERIAL" flash kernel_boot "$kp"
+                fb_run "$CONN_SERIAL" oem set-primary-boot android
+                ok "尾随内核刷入成功且已设默认启动 Android！"
+                ;;
+            3) fb_run "$CONN_SERIAL" oem set-primary-boot android && ok "设置成功！" ;;
+            4) run_restore_stock ;;
+            *) warn "已取消。" ;;
+        esac
+        return 0
+    fi
+
+    fb_unl="$(to_lower "$(fb_getvar "$CONN_SERIAL" unlocked)")"
+    if [ "$fb_unl" = "no" ]; then
+        die "设备处于原厂 Fastboot 且未解锁 BL，无法直接刷写未签名固件！"
+    fi
+
+    echo ""
+    info "检测到设备处于【原厂已解锁 Fastboot 模式】（活动槽位: _$fb_slot）"
+    echo "  [1] 推荐：先用 fastboot boot 内存无损试启动 PABL-FB（不改写闪存，最安全）"
+    echo "  [2] 正式 Fastboot 刷入（需提供本机当前版本的原厂 gpt_main4.bin 与 boot.img）"
+    echo "  [3] 一键还原原厂"
+    local ch
+    read -r -p "请选择操作 [推荐 1]: " ch
+    if [ "$ch" = "3" ]; then
+        run_restore_stock
+        return 0
+    fi
+    if [ -z "$ch" ] || [ "$ch" = "1" ]; then
+        info "正在内存无损引导 PABL-FB..."
+        fb_run "$CONN_SERIAL" boot "$pabl_local"
+        ok "已发送内存引导指令！"
+        return 0
+    fi
+
+    local gpt_in boot_in
+    read -r -p "请拖入本机原厂 gpt_main4.bin 路径: " gpt_in
+    gpt_in="${gpt_in%\"}"; gpt_in="${gpt_in#\"}"; gpt_in="${gpt_in%\'}"; gpt_in="${gpt_in#\'}"
+    [ -f "$gpt_in" ] || die "未找到: $gpt_in"
+    read -r -p "请拖入本机原厂 boot.img 路径: " boot_in
+    boot_in="${boot_in%\"}"; boot_in="${boot_in#\"}"; boot_in="${boot_in%\'}"; boot_in="${boot_in#\'}"
+    [ -f "$boot_in" ] || die "未找到: $boot_in"
+
+    local outdir="$BACKUPS_ROOT/fastboot_${CONN_SERIAL}_$(date '+%Y%m%d_%H%M%S')"
+    mkdir -p "$outdir"
+    local pjson
+    pjson="$(python3 "$CORE_PY" patch-fastboot-gpt --main "$gpt_in" --out-dir "$outdir" --mode noavb-rename --expect-slot "$fb_slot")"
+    [ "$(json_get "$pjson" "ok")" = "true" ] || die "$(json_get "$pjson" "error")"
+    local fb_both
+    fb_both="$(json_get "$pjson" "fastboot_both_target_path")"
+    ok "已生成 45056B 零空洞双端表: $fb_both"
+
+    DEVICE_MODIFIED=1
+    fb_run "$CONN_SERIAL" flash "boot_${fb_slot}" "$pabl_local" || die "刷入 boot_${fb_slot} 失败！"
+    fb_run "$CONN_SERIAL" flash partition:4 "$fb_both" || die "刷入 partition:4 失败！"
+    fb_run "$CONN_SERIAL" reboot
+    ok "请等待手机进入 PABL-FB 并同意 10 秒许可条款，然后按回车自动刷入尾随内核！"
+    read -r -p "手机进入 PABL-FB 主界面后按回车继续..." _
+    fb_run "$CONN_SERIAL" flash kernel_boot "$boot_in"
+    fb_run "$CONN_SERIAL" oem set-primary-boot android
+    ok "尾随内核刷入完成且已设默认启动 Android！"
+}
+
+# ==============================================================================
+# 8. 一键无损还原原厂（严格顺序：先原厂 GPT4，后原厂 boot）
+# ==============================================================================
+run_restore_stock() {
+    echo ""
+    printf "${C_YELLOW}==================== 【一键无损还原原厂 / 撤回伪回锁】 ====================${C_RESET}\n"
+    printf "${C_CYAN}安全铁律：严格按『先恢复原厂 LUN4 GPT (vbmeta_a)，再恢复原厂 boot』顺序执行！${C_RESET}\n"
+
+    local dirs=()
+    local d
+    for d in "$BACKUPS_ROOT"/*; do
+        [ -d "$d" ] && [ -f "$d/backup_manifest.json" ] && dirs+=("$d")
+    done
+
+    local chosen=""
+    if [ "${#dirs[@]}" -gt 0 ]; then
+        local i=1
+        for d in "${dirs[@]}"; do
+            echo "  [$i] $(basename "$d")"
+            i=$((i + 1))
+        done
+        echo "  [M] 手动拖入备份目录路径"
+        local sel
+        read -r -p "请选择备份序号: " sel
+        if [ "$(to_upper "$sel")" = "M" ]; then
+            read -r -p "请拖入备份目录路径: " chosen
+        elif [ "$sel" -ge 1 ] 2>/dev/null && [ "$sel" -le "${#dirs[@]}" ] 2>/dev/null; then
+            chosen="${dirs[$((sel - 1))]}"
+        fi
+    else
+        read -r -p "未自动找到备份目录，请拖入原厂备份目录路径: " chosen
+    fi
+    chosen="${chosen%\"}"; chosen="${chosen#\"}"; chosen="${chosen%\'}"; chosen="${chosen#\'}"
+    [ -d "$chosen" ] && [ -f "$chosen/backup_manifest.json" ] || die "无效的备份目录。"
+
+    local bm_json slot slot_up dev_name
+    bm_json="$(cat "$chosen/backup_manifest.json")"
+    slot="$(json_get "$bm_json" "active_slot")"
+    slot_up="$(to_upper "$slot")"
+    dev_name="$(json_get "$bm_json" "device_name")"
+
+    local stock_boot="$chosen/partitions_live/boot_${slot}.img"
+    local stock_fb_both="$chosen/gpt_staged/Stock_GPT_both4_${slot_up}.bin"
+    [ -f "$stock_boot" ] || die "备份目录缺少原厂 boot_${slot}.img！"
+
+    warn "即将还原设备 $dev_name (槽位 _$slot) 到备份时的原厂状态！"
+    local ok_in
+    read -r -p "确认还原请输入 YES: " ok_in
+    [ "$ok_in" = "YES" ] || { warn "已取消还原。"; return 0; }
+
+    if [ "$CONN_MODE" = "adb" ]; then
+        detect_adb_root
+        discover_lun4_disk
+        local boot_info boot_blk
+        boot_info="$(resolve_part_block "boot_${slot}")"
+        [ -n "$boot_info" ] || die "无法定位 boot_${slot}"
+        boot_blk="${boot_info%%|*}"
+
+        local tmp_r="$chosen/restore_check_tmp"
+        extract_live_gpt "$tmp_r"
+        local rjson
+        rjson="$(python3 "$CORE_PY" process-live-gpt --main "$tmp_r/gpt_main4.bin" --backup "$tmp_r/gpt_backup4.bin" --out-dir "$tmp_r" --mode restore)"
+        [ "$(json_get "$rjson" "ok")" = "true" ] || die "$(json_get "$rjson" "error")"
+
+        DEVICE_MODIFIED=1
+        if [ "$(json_get "$rjson" "changed")" = "true" ]; then
+            info "1/2 恢复原厂 LUN4 GPT（备表 -> 主表）..."
+            write_block_verified "$(json_get "$rjson" "backup_target_path")" "$LUN4_DISK" "$LUN4_SS" "$(json_get "$rjson" "backup_part_entry_lba")" "$(json_get "$rjson" "backup_target_sha256")" || die "恢复备 GPT 失败！"
+            write_block_verified "$(json_get "$rjson" "primary_target_path")" "$LUN4_DISK" "$LUN4_SS" 0 "$(json_get "$rjson" "primary_target_sha256")" || die "恢复主 GPT 失败！"
+            ok "原厂 LUN4 GPT 已恢复并通过校验！"
+        else
+            info "1/2 当前 LUN4 GPT 已是原厂布局，跳过。"
+        fi
+
+        info "2/2 恢复原厂 boot_${slot}.img..."
+        local bsha
+        bsha="$(python3 "$CORE_PY" sha256 "$stock_boot")"
+        write_block_verified "$stock_boot" "$boot_blk" 4096 0 "$bsha" || die "恢复原厂 boot_${slot} 失败！"
+        ok "原厂 boot_${slot} 已恢复并校验通过！重启即可回到纯原厂引导。"
+    else
+        [ -f "$stock_fb_both" ] || die "缺少 Fastboot 原厂双端表: $stock_fb_both"
+        local is_pabl
+        is_pabl="$(fb_getvar "$CONN_SERIAL" pabl-fb-device)"
+        DEVICE_MODIFIED=1
+        info "1/2 先刷回原厂 LUN4 GPT (partition:4)..."
+        fb_run "$CONN_SERIAL" flash partition:4 "$stock_fb_both" || die "刷回 partition:4 失败！"
+        local bt="boot_${slot}"
+        [ -n "$is_pabl" ] && bt="raw_boot_${slot}"
+        info "2/2 再刷回原厂 $bt..."
+        fb_run "$CONN_SERIAL" flash "$bt" "$stock_boot" || die "刷回 $bt 失败！"
+        ok "原厂分区表与原厂 boot 已全部刷回！可执行 fastboot reboot 重启。"
+    fi
+}
+
+# ==============================================================================
+# 9. 可选辅助：安全刷入兼容 NO_AVB 的 ABL / XBL
+# ==============================================================================
+run_flash_abl_xbl() {
+    [ "$CONN_MODE" = "adb" ] || die "刷入 ABL/XBL 请在开机 Root (ADB) 模式下执行。"
+    detect_adb_root
+    discover_lun4_disk
+    local bak_dir="$BACKUPS_ROOT/abl_xbl_bak_${CONN_SERIAL}_$(date '+%Y%m%d_%H%M%S')"
+    mkdir -p "$bak_dir"
+    extract_live_gpt "$bak_dir"
+    local gjson slot
+    gjson="$(python3 "$CORE_PY" process-live-gpt --main "$bak_dir/gpt_main4.bin" --backup "$bak_dir/gpt_backup4.bin" --out-dir "$bak_dir/tmp" --mode noavb-rename)"
+    slot="$(json_get "$gjson" "active_slot")"
+    [ "$slot" = "a" ] || [ "$slot" = "b" ] || die "无法确定当前活动槽位。"
+
+    local abl_p xbl_p
+    read -r -p "请拖入兼容的 abl.elf/abl.img（留空跳过）: " abl_p
+    read -r -p "请拖入兼容的 xbl.elf/xbl_s.melf（留空跳过）: " xbl_p
+    abl_p="${abl_p%\"}"; abl_p="${abl_p#\"}"; abl_p="${abl_p%\'}"; abl_p="${abl_p#\'}"
+    xbl_p="${xbl_p%\"}"; xbl_p="${xbl_p#\"}"; xbl_p="${xbl_p%\'}"; xbl_p="${xbl_p#\'}"
+
+    local pair role fpath
+    for pair in "abl|$abl_p" "xbl|$xbl_p"; do
+        role="${pair%%|*}"
+        fpath="${pair#*|}"
+        [ -z "$fpath" ] && continue
+        [ -f "$fpath" ] || die "文件不存在: $fpath"
+        python3 -c 'import sys; d=open(sys.argv[1],"rb").read(4); assert d==b"\x7fELF"' "$fpath" 2>/dev/null || die "$fpath 缺少 ELF 魔数，拒绝刷入！"
+        local pi blk sz
+        pi="$(resolve_part_block "${role}_${slot}")"
+        [ -n "$pi" ] || die "无法定位分区 ${role}_${slot}"
+        blk="${pi%%|*}"; sz="${pi##*|}"
+        local flen
+        flen="$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$fpath")"
+        [ "$flen" -le "$sz" ] || die "镜像大小 ($flen) 超过分区容量 ($sz)！"
+        backup_full_partition "${role}_${slot}" "$blk" "$sz" "$bak_dir" || die "备份 ${role}_${slot} 失败！"
+        ok "已备份原厂 ${role}_${slot}"
+        local fsha
+        fsha="$(python3 "$CORE_PY" sha256 "$fpath")"
+        DEVICE_MODIFIED=1
+        write_block_verified "$fpath" "$blk" 4096 0 "$fsha" || die "刷入 ${role}_${slot} 失败！"
+        ok "${role}_${slot} 刷入并回读校验 100% 通过！"
+    done
+}
+
+# ==============================================================================
+# 10. 主流程入口
+# ==============================================================================
+main() {
+    set_window_title
+    check_base_deps
+    fetch_manifest
+    show_banner_and_devices
+    ensure_platform_tools
+    wait_for_device
+
+    if [ "$OPT_RESTORE" -eq 1 ]; then
+        run_restore_stock
+        read -r -p "按回车键退出..." _ || true
+        exit 0
+    fi
+    if [ "$OPT_FLASH_ABL" -eq 1 ]; then
+        run_flash_abl_xbl
+        read -r -p "按回车键退出..." _ || true
+        exit 0
+    fi
+    if [ "$OPT_MENU" -eq 1 ]; then
+        echo "【功能菜单】"
+        echo "  [1] 自动识别机型并一键执行伪回锁（默认推荐）"
+        echo "  [2] 一键无损还原原厂（撤回伪回锁）"
+        echo "  [3] 单独刷入兼容 NO_AVB 的 ABL / XBL（如 K90 Ultra 3.0.302.0）"
+        local sel
+        read -r -p "请选择 [1-3]: " sel
+        if [ "$sel" = "2" ]; then run_restore_stock; read -r -p "按回车键退出..." _ || true; exit 0; fi
+        if [ "$sel" = "3" ]; then run_flash_abl_xbl; read -r -p "按回车键退出..." _ || true; exit 0; fi
+    fi
+
+    detect_and_guard_device
+    if [ "$CONN_MODE" = "adb" ]; then
+        run_adb_auto_relock
+    else
+        run_fastboot_auto_relock
+    fi
+    echo ""
+    read -r -p "操作已结束，按回车键关闭..." _ || true
+}
+
+main "$@"

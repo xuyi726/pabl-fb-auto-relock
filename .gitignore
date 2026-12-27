@@ -1,0 +1,14 @@
+# Runtime downloads, device backups, and platform-tools
+backups/
+downloads/
+platform-tools/
+platform-tools-mac/
+platform-tools-linux/
+*.img
+*.bin
+*.zip
+*.log
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
