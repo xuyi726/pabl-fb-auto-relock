@@ -1171,6 +1171,92 @@ namespace PablAutoRelock
             }
         }
 
+        public static void SwitchActiveSlot(GptImage gpt, string targetSlot)
+        {
+            if (targetSlot != "a" && targetSlot != "b")
+                throw new ArgumentException("Unsupported targetSlot: " + targetSlot);
+
+            string currentSlot, currentSrc;
+            DetectActiveSlot(gpt, out currentSlot, out currentSrc);
+            if (currentSlot != "a" && currentSlot != "b")
+                throw new InvalidOperationException("无法识别输入 GPT 的当前活动槽位: " + currentSlot);
+
+            string otherSlot = (targetSlot == "a") ? "b" : "a";
+
+            if (targetSlot != currentSlot)
+            {
+                Dictionary<string, GptEntry> byName = new Dictionary<string, GptEntry>();
+                List<string> bases = new List<string>();
+                HashSet<string> seen = new HashSet<string>();
+                for (int i = 0; i < gpt.Entries.Count; i++)
+                {
+                    GptEntry e = gpt.Entries[i];
+                    if (e.IsEmpty) continue;
+                    byName[e.Name] = e;
+                    if (e.Name.EndsWith("_a") || e.Name.EndsWith("_b"))
+                    {
+                        string b = e.Name.Substring(0, e.Name.Length - 2);
+                        if (!seen.Contains(b)) { seen.Add(b); bases.Add(b); }
+                    }
+                }
+                for (int i = 0; i < bases.Count; i++)
+                {
+                    GptEntry ea = null, eb = null;
+                    byName.TryGetValue(bases[i] + "_a", out ea);
+                    byName.TryGetValue(bases[i] + "_b", out eb);
+                    if (ea != null && eb != null)
+                    {
+                        byte[] tmp = ea.TypeGuid;
+                        ea.TypeGuid = eb.TypeGuid;
+                        eb.TypeGuid = tmp;
+                    }
+                }
+            }
+
+            GptEntry vbA = gpt.FindEntry("vbmeta_a");
+            GptEntry xbA = gpt.FindEntry("xbmeta_a");
+            GptEntry vbB = gpt.FindEntry("vbmeta_b");
+            if (vbA == null && vbB != null)
+            {
+                vbB.TypeGuid = (targetSlot == "b") ? (byte[])VbmetaActiveTypeGuid.Clone() : (byte[])InactiveTypeGuid.Clone();
+            }
+            if (xbA != null)
+            {
+                xbA.TypeGuid = (byte[])InactiveTypeGuid.Clone();
+            }
+
+            // 关键修复：若输入为产线 gpt_main4.bin（currentSrc == "type_guid"，A/B 属性位全 0），
+            // 即使 targetSlot == currentSlot 也必须写入标准高通可启动 A/B 属性位，否则重启后 ABL 判无可用槽位直进原厂 Fastboot！
+            if (targetSlot == currentSlot && currentSrc == "attributes")
+                return;
+
+            const ulong PART_ATT_AB_ALL_MASK = 0xFFUL << 48;
+            const ulong ACTIVE_BOOT_BITS    = (3UL << 48) | (1UL << 50) | (6UL << 51) | (1UL << 54);
+            const ulong INACTIVE_BOOT_BITS  = (2UL << 48) | (6UL << 51) | (1UL << 54);
+            const ulong ACTIVE_OTHER_BITS   = (3UL << 48) | (1UL << 50) | (7UL << 51) | (1UL << 54);
+            const ulong INACTIVE_OTHER_BITS = (2UL << 48) | (7UL << 51) | (1UL << 54);
+
+            string bootTgt = "boot_" + targetSlot;
+            string bootOth = "boot_" + otherSlot;
+            string sufTgt  = "_" + targetSlot;
+            string sufOth  = "_" + otherSlot;
+
+            for (int i = 0; i < gpt.Entries.Count; i++)
+            {
+                GptEntry e = gpt.Entries[i];
+                if (e.IsEmpty) continue;
+                string nm = e.Name;
+                if (nm == bootTgt)
+                    e.Attrs = (e.Attrs & ~PART_ATT_AB_ALL_MASK) | ACTIVE_BOOT_BITS;
+                else if (nm == bootOth)
+                    e.Attrs = (e.Attrs & ~PART_ATT_AB_ALL_MASK) | INACTIVE_BOOT_BITS;
+                else if (nm.EndsWith(sufTgt))
+                    e.Attrs = (e.Attrs & ~PART_ATT_AB_ALL_MASK) | ACTIVE_OTHER_BITS;
+                else if (nm.EndsWith(sufOth))
+                    e.Attrs = (e.Attrs & ~PART_ATT_AB_ALL_MASK) | INACTIVE_OTHER_BITS;
+            }
+        }
+
         public static GptPatchPlanResult PatchMainGptForFastboot(string mainPath, string outDir, string mode, string expectSlot)
         {
             GptPatchPlanResult res = new GptPatchPlanResult();
@@ -1185,22 +1271,40 @@ namespace PablAutoRelock
                     res.Error = "输入的 gpt_main4 自检失败: " + string.Join("; ", vm.Errors.ToArray());
                     return res;
                 }
-                if (!string.IsNullOrEmpty(expectSlot) && expectSlot != "any" && vm.ActiveSlot != expectSlot)
+
+                string targetSlot = (!string.IsNullOrEmpty(expectSlot) && expectSlot != "any") ? expectSlot : vm.ActiveSlot;
+                if (targetSlot != "a" && targetSlot != "b")
                 {
                     res.Ok = false;
-                    res.Error = "输入的 gpt_main4 活动槽位(" + vm.ActiveSlot + ")与手机当前活动槽位(" + expectSlot + ")不一致！请导出本机当前槽位 GPT 或确认槽位。";
+                    res.Error = "无法确定目标活动槽位: " + targetSlot;
                     return res;
                 }
 
                 Directory.CreateDirectory(outDir);
+                string slotTag = targetSlot.ToUpperInvariant();
+
+                // 同步生成一份带合法 A/B 启动属性的原厂恢复双端表（供随时一键还原）
+                GptImage stockWork = mainGpt.Clone();
+                SwitchActiveSlot(stockWork, targetSlot);
+                if (ClassifyLayout(stockWork) == "noavb-rename") ApplyNoAvbRestore(stockWork);
+                stockWork.RecomputeCrcs();
+                if (ClassifyLayout(stockWork) == "stock")
+                {
+                    byte[] stockFb = BuildFastbootBothBytes(stockWork);
+                    string stockFbPath = Path.Combine(outDir, "Stock_GPT_both4_" + slotTag + ".bin");
+                    File.WriteAllBytes(stockFbPath, stockFb);
+                    res.FastbootBothStockPath = stockFbPath;
+                }
+
                 GptImage work = mainGpt.Clone();
+                SwitchActiveSlot(work, targetSlot);
                 List<string> renamed = (mode == "restore") ? ApplyNoAvbRestore(work) : ApplyNoAvbRename(work);
                 string expectLayout = (mode == "restore") ? "stock" : "noavb-rename";
                 work.RecomputeCrcs();
 
                 byte[] outMainBytes = work.Serialize();
                 GptImage checkMain = Parse(outMainBytes);
-                GptVerifyResult vOut = Verify(checkMain, expectLayout, vm.ActiveSlot);
+                GptVerifyResult vOut = Verify(checkMain, expectLayout, targetSlot);
                 if (!vOut.Ok)
                 {
                     res.Ok = false;
@@ -1209,15 +1313,14 @@ namespace PablAutoRelock
                 }
 
                 byte[] fbBoth = BuildFastbootBothBytes(checkMain);
-                string slotTag = vm.ActiveSlot.ToUpperInvariant();
                 string fbPath = Path.Combine(outDir, "Fastboot_GPT_both4_" + mode + "_" + slotTag + ".bin");
                 File.WriteAllBytes(fbPath, fbBoth);
 
                 res.Ok = true;
                 res.LiveLayout = vm.Layout;
                 res.TargetLayout = vOut.Layout;
-                res.ActiveSlot = vm.ActiveSlot;
-                res.ActiveSlotSource = vm.ActiveSlotSource;
+                res.ActiveSlot = targetSlot;
+                res.ActiveSlotSource = vOut.ActiveSlotSource;
                 res.SectorSize = mainGpt.SectorSize;
                 res.PartCount = vm.PartCount;
                 res.Changed = !CryptoHelper.BytesEqual(outMainBytes, rawMain);
@@ -3473,26 +3576,96 @@ function Invoke-FastbootAutoRelock {
     if (-not (Test-Path -LiteralPath $bootIn)) { throw "未找到原厂 boot.img: $bootIn" }
 
     $ts = Get-Date -Format "yyyyMMdd_HHmmss"
-    $outDir = Join-Path $BackupsRoot "fastboot_${devSerial}_${ts}"
-    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-    $plan = [PablAutoRelock.GptEngine]::PatchMainGptForFastboot($gptIn, $outDir, "noavb-rename", $slot)
+    $shortDev = ($TargetDevice.Spec -split "/")[-1]
+    $outDir = Join-Path $BackupsRoot "fastboot_${shortDev}_${devSerial}_${ts}"
+    $gptStagedDir = Join-Path $outDir "gpt_staged"
+    $partBakDir = Join-Path $outDir "partitions_live"
+    New-Item -ItemType Directory -Force -Path $gptStagedDir, $partBakDir | Out-Null
+    $script:CurrentBackupDir = $outDir
+    $script:LogFile = Join-Path $outDir "run.log"
+
+    Copy-Item -LiteralPath $bootIn -Destination (Join-Path $partBakDir "boot_$slot.img") -Force
+    $plan = [PablAutoRelock.GptEngine]::PatchMainGptForFastboot($gptIn, $gptStagedDir, "noavb-rename", $slot)
     if (-not $plan.Ok) { throw $plan.Error }
 
-    Write-Ok "已生成并校验 45056B 零空洞双端分区表: $($plan.FastbootBothTargetPath)"
-    Write-Info "1/3 刷入 PABL-FB 到 boot_$slot..."
+    $manifestObj = @{
+        created_at   = (Get-Date).ToString("o")
+        device_spec  = $TargetDevice.Spec
+        device_name  = $TargetDevice.Display
+        serial       = $devSerial
+        active_slot  = $slot
+        source       = "fastboot_mode"
+    }
+    [System.IO.File]::WriteAllText((Join-Path $outDir "backup_manifest.json"), ($manifestObj | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false))
+    $guidePath = Write-RescueGuideFile -BackupDir $outDir -Slot $slot -DeviceDisplay $TargetDevice.Display
+
+    Write-Ok "已生成并校验 45056B 零空洞双端分区表（含完整 A/B 启动属性）: $($plan.FastbootBothTargetPath)"
+    Write-Info "已同步生成原厂恢复表与救援指南: $guidePath"
+    Write-Info "1/4 刷入 PABL-FB 到 boot_$slot..."
     $script:DeviceModified = $true
     Invoke-Fastboot -DevSerial $devSerial -ArgsList @("flash", "boot_$slot", $pablImgLocal) | Out-Null
-    Write-Info "2/3 刷入零空洞更名 GPT4 到 partition:4..."
+    Write-Info "2/4 刷入零空洞更名 GPT4 到 partition:4..."
     Invoke-Fastboot -DevSerial $devSerial -ArgsList @("flash", "partition:4", $plan.FastbootBothTargetPath) | Out-Null
-    Write-Info "3/3 重启进入 PABL-FB..."
+    Write-Info "3/4 激活槽位 _$slot (fastboot set_active $slot)..."
+    Invoke-Fastboot -DevSerial $devSerial -ArgsList @("set_active", $slot) -NoCheck | Out-Null
+    Write-Info "4/4 重启进入 PABL-FB..."
     Invoke-Fastboot -DevSerial $devSerial -ArgsList @("reboot") | Out-Null
 
     Write-Host ""
-    Write-Ok "请在手机屏幕等待 10 秒并同意 PABL-FB 非商业条款进入主界面，然后按回车自动刷入尾随内核 kernel_boot 并设默认启动 Android！"
-    [void](Read-Host "手机已进入 PABL-FB 主界面后按回车继续")
+    Write-Ok "请观察手机屏幕：等待 10 秒并同意 PABL-FB 非商业条款进入 PABL-FB 主界面后，再按回车！"
+    Write-Warn "（如果手机重启后又回到原厂 Fastboot 界面，直接按回车，脚本会自动检测并给出修复/一键还原选项！）"
+
+    while ($true) {
+        [void](Read-Host "手机已进入 PABL-FB 主界面后按回车继续")
+        $pablDevCheck = Get-FastbootVar -DevSerial $devSerial -VarName "pabl-fb-device"
+        if (-not [string]::IsNullOrWhiteSpace($pablDevCheck)) {
+            Write-Ok "已确认设备成功进入 PABL-FB Fastboot 模式！(pabl-fb-device=$pablDevCheck)"
+            break
+        }
+
+        Write-Host ""
+        Write-Err "检测到当前连接的仍是【原厂 Fastboot】，尚未进入 PABL-FB！（已拦截误刷 kernel_boot）"
+        Write-Warn "常见原因："
+        Write-Warn "  1. 手机当前仍停留在原厂 Fastboot 或尚未同意 PABL-FB 首次协议条款；"
+        Write-Warn "  2. 当前系统版本的 ABL / XBL 较新，不支持 NO_AVB 启动（例如 HyperOS 2026年2月后固件，或 K90 Ultra 未使用 3.0.302.0 ABL/XBL），导致原厂 ABL 拒绝无校验启动而直接回退原厂 Fastboot。"
+        Write-Host ""
+        Write-Host "  [1] 重新检测（如刚刚才进 PABL-FB 主界面）" -ForegroundColor Cyan
+        Write-Host "  [2] 再执行一次 fastboot set_active $slot + reboot 尝试启动 PABL-FB" -ForegroundColor Yellow
+        Write-Host "  [3] 立即一键无损还原原厂（刷回原厂 partition:4 + 原厂 boot_$slot 正常开机）" -ForegroundColor Green
+        Write-Host "  [0] 退出脚本" -ForegroundColor Gray
+        $fixPick = (Read-Host "请选择 [1/2/3/0]").Trim()
+        if ($fixPick -eq "1") {
+            continue
+        } elseif ($fixPick -eq "2") {
+            Invoke-Fastboot -DevSerial $devSerial -ArgsList @("set_active", $slot) -NoCheck | Out-Null
+            Invoke-Fastboot -DevSerial $devSerial -ArgsList @("reboot") | Out-Null
+            Write-Info "已重新激活槽位 _$slot 并重启，请观察手机是否进入 PABL-FB..."
+            continue
+        } elseif ($fixPick -eq "3") {
+            if ($plan.FastbootBothStockPath -and (Test-Path -LiteralPath $plan.FastbootBothStockPath)) {
+                Write-Info "1/3 刷回原厂 LUN4 GPT (partition:4)..."
+                Invoke-Fastboot -DevSerial $devSerial -ArgsList @("flash", "partition:4", $plan.FastbootBothStockPath) | Out-Null
+                Invoke-Fastboot -DevSerial $devSerial -ArgsList @("set_active", $slot) -NoCheck | Out-Null
+                Write-Info "2/3 刷回原厂 boot_$slot..."
+                Invoke-Fastboot -DevSerial $devSerial -ArgsList @("flash", "boot_$slot", $bootIn) | Out-Null
+                Write-Info "3/3 重启回原厂系统..."
+                Invoke-Fastboot -DevSerial $devSerial -ArgsList @("reboot") | Out-Null
+                $script:DeviceModified = $false
+                Write-Ok "已无损还原原厂并重启！您的系统与数据完全保留。"
+                return
+            } else {
+                throw "未找到原厂恢复表，请参考 $guidePath 手动恢复。"
+            }
+        } else {
+            throw "设备尚未进入 PABL-FB，已安全中止（原厂恢复文件位于 $outDir）。"
+        }
+    }
+
+    Write-Info "正在向 PABL-FB 刷入尾随内核 kernel_boot..."
     Invoke-Fastboot -DevSerial $devSerial -ArgsList @("flash", "kernel_boot", $bootIn) | Out-Null
+    Write-Info "正在将默认启动系统设为 Android..."
     Invoke-Fastboot -DevSerial $devSerial -ArgsList @("oem", "set-primary-boot", "android") | Out-Null
-    Write-Ok "尾随内核刷入完成且已设默认启动 Android！执行 fastboot continue 即可开机。"
+    Write-Ok "尾随内核刷入完成且已设默认启动 Android！现在可以执行 fastboot continue 开机进入伪回锁系统。"
 }
 
 # ==============================================================================

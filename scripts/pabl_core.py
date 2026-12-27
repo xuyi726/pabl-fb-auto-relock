@@ -1124,6 +1124,57 @@ def cmd_process_live_gpt(args: argparse.Namespace) -> int:
         return 0
 
 
+def switch_active_slot(gpt: GptImage, target_slot: str) -> None:
+    if target_slot not in ("a", "b"):
+        raise ValueError(f"Unsupported target_slot: {target_slot}")
+    current_slot, current_src = detect_active_slot(gpt)
+    if current_slot not in ("a", "b"):
+        raise ValueError(f"无法识别输入 GPT 的当前活动槽位: {current_slot}")
+    other_slot = "b" if target_slot == "a" else "a"
+
+    if target_slot != current_slot:
+        by_name = {e.name: e for e in gpt.entries if not e.is_empty}
+        seen: set[str] = set()
+        for name in list(by_name.keys()):
+            if name.endswith("_a") or name.endswith("_b"):
+                base = name[:-2]
+                if base not in seen:
+                    seen.add(base)
+                    ea = by_name.get(f"{base}_a")
+                    eb = by_name.get(f"{base}_b")
+                    if ea is not None and eb is not None:
+                        ea.type_guid, eb.type_guid = eb.type_guid, ea.type_guid
+
+    vb_a = gpt.find_entry("vbmeta_a")
+    xb_a = gpt.find_entry("xbmeta_a")
+    vb_b = gpt.find_entry("vbmeta_b")
+    if vb_a is None and vb_b is not None:
+        vb_b.type_guid = VBMETA_ACTIVE_TYPE_GUID if target_slot == "b" else INACTIVE_TYPE_GUID
+    if xb_a is not None:
+        xb_a.type_guid = INACTIVE_TYPE_GUID
+
+    if target_slot == current_slot and current_src == "attributes":
+        return
+
+    ab_mask = 0xFF << 48
+    active_boot_bits = (3 << 48) | (1 << 50) | (6 << 51) | (1 << 54)
+    inactive_boot_bits = (2 << 48) | (6 << 51) | (1 << 54)
+    active_other_bits = (3 << 48) | (1 << 50) | (7 << 51) | (1 << 54)
+    inactive_other_bits = (2 << 48) | (7 << 51) | (1 << 54)
+
+    for e in gpt.entries:
+        if e.is_empty:
+            continue
+        if e.name == f"boot_{target_slot}":
+            e.attrs = (e.attrs & ~ab_mask) | active_boot_bits
+        elif e.name == f"boot_{other_slot}":
+            e.attrs = (e.attrs & ~ab_mask) | inactive_boot_bits
+        elif e.name.endswith(f"_{target_slot}"):
+            e.attrs = (e.attrs & ~ab_mask) | active_other_bits
+        elif e.name.endswith(f"_{other_slot}"):
+            e.attrs = (e.attrs & ~ab_mask) | inactive_other_bits
+
+
 def cmd_patch_fastboot_gpt(args: argparse.Namespace) -> int:
     try:
         raw_main = Path(args.main).read_bytes()
@@ -1132,31 +1183,47 @@ def cmd_patch_fastboot_gpt(args: argparse.Namespace) -> int:
         if not vm["ok"]:
             print(json.dumps({"ok": False, "error": "输入 gpt_main4 自检失败: " + "; ".join(vm["errors"])}))
             return 0
-        if args.expect_slot and args.expect_slot != "any" and vm["active_slot"] != args.expect_slot:
-            print(json.dumps({"ok": False, "error": f"输入 gpt_main4 活动槽({vm['active_slot']})与手机当前槽({args.expect_slot})不一致！"}))
+        target_slot = args.expect_slot if (args.expect_slot and args.expect_slot != "any") else vm["active_slot"]
+        if target_slot not in ("a", "b"):
+            print(json.dumps({"ok": False, "error": f"无法确定目标活动槽位: {target_slot}"}))
             return 0
 
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
+        slot_tag = target_slot.upper()
+
+        stock_work = main_gpt.clone()
+        switch_active_slot(stock_work, target_slot)
+        if classify_layout(stock_work) == "noavb-rename":
+            apply_noavb_restore(stock_work)
+        stock_work.recompute_crcs()
+        stock_fb_path = ""
+        if classify_layout(stock_work) == "stock":
+            sp = out_dir / f"Stock_GPT_both4_{slot_tag}.bin"
+            sp.write_bytes(build_fastboot_both_bytes(stock_work))
+            stock_fb_path = str(sp)
+
         work = main_gpt.clone()
+        switch_active_slot(work, target_slot)
         renamed = apply_noavb_restore(work) if args.mode == "restore" else apply_noavb_rename(work)
         expect_layout = "stock" if args.mode == "restore" else "noavb-rename"
         work.recompute_crcs()
         out_main_bytes = work.serialize()
         check_main = parse_gpt_bytes(out_main_bytes)
-        v_out = verify_gpt(check_main, expect_layout=expect_layout, expect_slot=vm["active_slot"])
+        v_out = verify_gpt(check_main, expect_layout=expect_layout, expect_slot=target_slot)
         if not v_out["ok"]:
             print(json.dumps({"ok": False, "error": "修补后 GPT 自检失败: " + "; ".join(v_out["errors"])}))
             return 0
 
         fb_bytes = build_fastboot_both_bytes(check_main)
-        fb_path = out_dir / f"Fastboot_GPT_both4_{args.mode}_{vm['active_slot'].upper()}.bin"
+        fb_path = out_dir / f"Fastboot_GPT_both4_{args.mode}_{slot_tag}.bin"
         fb_path.write_bytes(fb_bytes)
         print(json.dumps({
             "ok": True,
-            "active_slot": vm["active_slot"],
+            "active_slot": target_slot,
             "renamed_summary": ", ".join(renamed) if renamed else "none",
             "fastboot_both_target_path": str(fb_path),
+            "fastboot_both_stock_path": stock_fb_path,
             "sha256": sha256_bytes(fb_bytes),
         }))
         return 0

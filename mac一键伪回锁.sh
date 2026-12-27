@@ -1333,21 +1333,80 @@ run_fastboot_auto_relock() {
     boot_in="${boot_in%\"}"; boot_in="${boot_in#\"}"; boot_in="${boot_in%\'}"; boot_in="${boot_in#\'}"
     [ -f "$boot_in" ] || die "未找到: $boot_in"
 
-    local outdir="$BACKUPS_ROOT/fastboot_${CONN_SERIAL}_$(date '+%Y%m%d_%H%M%S')"
-    mkdir -p "$outdir"
+    local short_dev outdir gpt_staged part_bak
+    short_dev="${TARGET_SPEC##*/}"
+    outdir="$BACKUPS_ROOT/fastboot_${short_dev}_${CONN_SERIAL}_$(date '+%Y%m%d_%H%M%S')"
+    gpt_staged="$outdir/gpt_staged"
+    part_bak="$outdir/partitions_live"
+    mkdir -p "$gpt_staged" "$part_bak"
+    CURRENT_BACKUP_DIR="$outdir"
+    LOG_FILE="$outdir/run.log"
+    cp "$boot_in" "$part_bak/boot_${fb_slot}.img"
+
     local pjson
-    pjson="$(python3 "$CORE_PY" patch-fastboot-gpt --main "$gpt_in" --out-dir "$outdir" --mode noavb-rename --expect-slot "$fb_slot")"
+    pjson="$(python3 "$CORE_PY" patch-fastboot-gpt --main "$gpt_in" --out-dir "$gpt_staged" --mode noavb-rename --expect-slot "$fb_slot")"
     [ "$(json_get "$pjson" "ok")" = "true" ] || die "$(json_get "$pjson" "error")"
-    local fb_both
+    local fb_both fb_stock
     fb_both="$(json_get "$pjson" "fastboot_both_target_path")"
-    ok "已生成 45056B 零空洞双端表: $fb_both"
+    fb_stock="$(json_get "$pjson" "fastboot_both_stock_path")"
+
+    python3 -c '
+import json, sys, datetime
+obj = {"created_at": datetime.datetime.now().isoformat(), "device_spec": sys.argv[1], "device_name": sys.argv[2], "serial": sys.argv[3], "active_slot": sys.argv[4], "source": "fastboot_mode"}
+open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+' "$TARGET_SPEC" "$TARGET_DISPLAY" "$CONN_SERIAL" "$fb_slot" "$outdir/backup_manifest.json"
+    write_rescue_guide "$outdir" "$fb_slot" "$TARGET_DISPLAY"
+
+    ok "已生成 45056B 零空洞双端表（含完整 A/B 启动属性）: $fb_both"
 
     DEVICE_MODIFIED=1
+    info "1/4 刷入 PABL-FB 到 boot_${fb_slot}..."
     fb_run "$CONN_SERIAL" flash "boot_${fb_slot}" "$pabl_local" || die "刷入 boot_${fb_slot} 失败！"
+    info "2/4 刷入零空洞更名 GPT4 到 partition:4..."
     fb_run "$CONN_SERIAL" flash partition:4 "$fb_both" || die "刷入 partition:4 失败！"
+    info "3/4 激活槽位 _${fb_slot} (fastboot set_active ${fb_slot})..."
+    fb_run "$CONN_SERIAL" set_active "$fb_slot" >/dev/null 2>&1 || true
+    info "4/4 重启进入 PABL-FB..."
     fb_run "$CONN_SERIAL" reboot
-    ok "请等待手机进入 PABL-FB 并同意 10 秒许可条款，然后按回车自动刷入尾随内核！"
-    read -r -p "手机进入 PABL-FB 主界面后按回车继续..." _
+
+    ok "请观察手机屏幕：等待 10 秒并同意 PABL-FB 非商业条款进入主界面后再按回车！"
+    warn "（如果手机仍重启回原厂 Fastboot，直接按回车，脚本会自动检测并提供重试/一键还原原厂！）"
+    while true; do
+        read -r -p "手机已进入 PABL-FB 主界面后按回车继续..." _
+        local chk_pabl
+        chk_pabl="$(fb_getvar "$CONN_SERIAL" pabl-fb-device)"
+        if [ -n "$chk_pabl" ]; then
+            ok "已确认设备成功进入 PABL-FB Fastboot 模式！(pabl-fb-device=$chk_pabl)"
+            break
+        fi
+        err "检测到当前连接的仍是【原厂 Fastboot】，尚未进入 PABL-FB！（已拦截误刷 kernel_boot）"
+        warn "常见原因：1) 尚未进入 PABL-FB 或未同意 10 秒条款；2) 当前系统版本 ABL/XBL 较新不支持 NO_AVB 启动（建议换用 2026年2月前原厂包或 K90 Ultra 3.0.302.0 的 ABL/XBL）。"
+        echo "  [1] 重新检测"
+        echo "  [2] 再执行一次 fastboot set_active ${fb_slot} + reboot"
+        echo "  [3] 立即一键无损还原原厂（刷回原厂 partition:4 + 原厂 boot_${fb_slot} 正常开机）"
+        echo "  [0] 退出"
+        local fp
+        read -r -p "请选择 [1/2/3/0]: " fp
+        if [ "$fp" = "1" ]; then
+            continue
+        elif [ "$fp" = "2" ]; then
+            fb_run "$CONN_SERIAL" set_active "$fb_slot" >/dev/null 2>&1 || true
+            fb_run "$CONN_SERIAL" reboot
+            continue
+        elif [ "$fp" = "3" ]; then
+            [ -n "$fb_stock" ] && [ -f "$fb_stock" ] || die "缺少原厂恢复表，请参考 $outdir/失败救援指南.txt"
+            fb_run "$CONN_SERIAL" flash partition:4 "$fb_stock" || die "刷回原厂 partition:4 失败！"
+            fb_run "$CONN_SERIAL" set_active "$fb_slot" >/dev/null 2>&1 || true
+            fb_run "$CONN_SERIAL" flash "boot_${fb_slot}" "$boot_in" || die "刷回原厂 boot_${fb_slot} 失败！"
+            fb_run "$CONN_SERIAL" reboot
+            DEVICE_MODIFIED=0
+            ok "已无损还原原厂并重启！"
+            return 0
+        else
+            die "设备尚未进入 PABL-FB，已安全中止（原厂恢复文件位于 $outdir）。"
+        fi
+    done
+
     fb_run "$CONN_SERIAL" flash kernel_boot "$boot_in"
     fb_run "$CONN_SERIAL" oem set-primary-boot android
     ok "尾随内核刷入完成且已设默认启动 Android！"
