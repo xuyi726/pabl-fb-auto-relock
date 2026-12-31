@@ -82,6 +82,7 @@ DEVICE_DISPLAY_NAMES = {
     "sm8750/xiaomi-annibale": "Redmi K90 / POCO F8 Pro (annibale / P11)",
     "sm8750/xiaomi-bixi": "Xiaomi MIX Flip 2 (bixi / O8) [折叠屏须展开内屏, 须OS3.0.6.0 ABL]",
     "sm8735/xiaomi-onyx": "Redmi Turbo 4 Pro (onyx / 25053RT47C) [SM8735, 须OS3.0.11.0 ABL]",
+    "sm8550/xiaomi-socrates": "Redmi K60 Pro (socrates / 22127RK46C) [SM8550, 须OS3.0.4.0 ABL] 合作者:coolapk@小鑫不会玩机呀",
     "sm8550/xiaomi-vermeer": "Redmi K70 (vermeer / 23113RKC6C) [SM8550, 须OS3.0.9.0 ABL] 合作者:coolapk@小鑫不会玩机呀",
     "sm8750/xiaomi-miro": "Redmi K80 Pro / POCO F7 Ultra (miro / 24122RKC7C) 收编自coolapk@陈情安",
     "sm8475/xiaomi-mayfly": "Xiaomi 12S (mayfly / L3S) [不支持NO_AVB伪回锁]",
@@ -137,6 +138,13 @@ NIGHTLY_DEVICES = [
         "display": DEVICE_DISPLAY_NAMES["sm8735/xiaomi-onyx"],
         "aliases": ["onyx", "25053RT47C", "Redmi Turbo 4 Pro", "xiaomi-onyx"],
         "note": "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #9)",
+    },
+    {
+        "spec": "sm8550/xiaomi-socrates",
+        "productTag": "SOCRATES",
+        "display": DEVICE_DISPLAY_NAMES["sm8550/xiaomi-socrates"],
+        "aliases": ["socrates", "22127RK46C", "Redmi K60 Pro", "xiaomi-socrates"],
+        "note": "社区适配 (合作者:coolapk@小鑫不会玩机呀，参考仓库: https://github.com/xiaoxin-creator/k60pro-pabl-fb，SM8550，上游收录 Nightly/正式版后自动解锁在线下载，当前可配 --local-img 导入自建镜像)",
     },
     {
         "spec": "sm8550/xiaomi-vermeer",
@@ -213,6 +221,12 @@ XIAOMI_OLD_ABL_XBL_CATALOG: dict[str, dict[str, Any]] = {
         "relPath": "OS3.0.11.0.WPYCNXM/piano-ota_full-OS3.0.11.0.WPYCNXM-user-16.0-1491cbf14d.zip",
         "abl": {"offset": 344028, "length": 317388, "size": 335872, "sha256": "01b973c13113b678bc04fb1c122e742fbfc41ba94939bb3bda248d661e4538cb"},
         "xbl": {"offset": 9713482161, "length": 407388, "size": 1191936, "sha256": "886be892e0b91c35ea237a32530582a9b6025645dd8333b18bab3ca35c56fb92"},
+    },
+    "socrates": {
+        "version": "OS3.0.4.0.VMKCNXM",
+        "relPath": "OS3.0.4.0.VMKCNXM/socrates-ota_full-OS3.0.4.0.VMKCNXM-user-15.0-6f309b083f.zip",
+        "abl": {"offset": 264411, "length": 226952, "size": 233472, "sha256": "b76e4eebfe99bb4905d5567dc862873e6796a5ae7478eedb4b7f9dbc694267a3"},
+        "xbl": {"offset": 6955738250, "length": 439172, "size": 1200128, "sha256": "591c6833131b175c6196b5d92bb715f4863cd31b89ea7f3041f21feb001c5dbf"},
     },
     "vermeer": {
         "version": "OS3.0.9.0.WNKCNXM",

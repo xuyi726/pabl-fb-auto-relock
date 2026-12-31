@@ -752,7 +752,7 @@ ANDROID_SLOT_PROP=""
 
 has_device_special_notes() {
     case "$1" in
-        sm8750/xiaomi-haotian|sm8750/xiaomi-dada|sm8750/xiaomi-xuanyuan|sm8750/xiaomi-warsaw|sm8750/xiaomi-annibale|sm8750/xiaomi-bixi|sm8735/xiaomi-onyx|sm8550/xiaomi-vermeer|sm8750/xiaomi-miro)
+        sm8750/xiaomi-haotian|sm8750/xiaomi-dada|sm8750/xiaomi-xuanyuan|sm8750/xiaomi-warsaw|sm8750/xiaomi-annibale|sm8750/xiaomi-bixi|sm8735/xiaomi-onyx|sm8550/xiaomi-socrates|sm8550/xiaomi-vermeer|sm8750/xiaomi-miro)
             return 0 ;;
         *)
             return 1 ;;
@@ -787,6 +787,11 @@ print_device_special_notes() {
         sm8735/xiaomi-onyx)
             printf "${C_YELLOW}  1. NO_AVB 伪回锁运行环境须使用兼容旧版官方签名 abl（如 OS3.0.11.0.WOLCNXM / 3.0.306.0），本脚本支持从小米官方 CDN 流式按需提取对应旧版 abl/xbl（仅约 704 KiB），下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入（请先核对 ARB）。${C_RESET}\n"
             printf "${C_YELLOW}  2. 请务必确认当前活动槽位为 _a；切勿在小米机型原厂 Fastboot 下盲目执行 fastboot --set-active=a！${C_RESET}\n"
+            ;;
+        sm8550/xiaomi-socrates)
+            printf "${C_YELLOW}  1. 仅适用于 Redmi K60 Pro (socrates / 22127RK46C / SM8550)，切勿用于 K60 / K60E / K60 至尊版！适配来源：合作者 coolapk@小鑫不会玩机呀 (https://github.com/xiaoxin-creator/k60pro-pabl-fb)。${C_RESET}\n"
+            printf "${C_YELLOW}  2. 实机验证基线为 OS3.0.304.0.WMKCNXM (Android 16，256 GB，A 槽，anti=1)，须配用 OS3.0.4.0.VMKCNXM 官方签名旧版 abl（本脚本支持从小米官方 CDN 流式按需提取 OS3.0.4.0.VMKCNXM 旧版 abl/xbl，仅约 651 KiB，下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入）。${C_RESET}\n"
+            printf "${C_YELLOW}  3. 重要提醒：切勿执行任何真实回锁命令 (oem lock / flashing lock)；当前 K60 Pro 电池电压上报未完全适配，切勿在 PABL-FB 菜单长时间停留充电。若原数据在解锁 ORANGE 态初始化，首次切入 NO_AVB 可能需要清空 metadata/userdata 重建数据，请提前备份个人资料。${C_RESET}\n"
             ;;
         sm8550/xiaomi-vermeer)
             printf "${C_YELLOW}  1. 仅适用于 Redmi K70 (vermeer / 23113RKC6C / SM8550)，切勿用于 K70 Pro / K70E / K70 至尊版！适配来源：合作者 coolapk@小鑫不会玩机呀 (https://github.com/WASDDestroy/post-abl-fastboot/pull/18)。${C_RESET}\n"

@@ -2891,6 +2891,7 @@ $DeviceDisplayNames = @{
     "sm8750/xiaomi-annibale" = "Redmi K90 / POCO F8 Pro (annibale / P11)"
     "sm8750/xiaomi-bixi"     = "Xiaomi MIX Flip 2 (bixi / O8) [折叠屏须展开内屏, 须OS3.0.6.0 ABL]"
     "sm8735/xiaomi-onyx"     = "Redmi Turbo 4 Pro (onyx / 25053RT47C) [SM8735, 须OS3.0.11.0 ABL]"
+    "sm8550/xiaomi-socrates" = "Redmi K60 Pro (socrates / 22127RK46C) [SM8550, 须OS3.0.4.0 ABL] 合作者:coolapk@小鑫不会玩机呀"
     "sm8550/xiaomi-vermeer"  = "Redmi K70 (vermeer / 23113RKC6C) [SM8550, 须OS3.0.9.0 ABL] 合作者:coolapk@小鑫不会玩机呀"
     "sm8750/xiaomi-miro"     = "Redmi K80 Pro / POCO F7 Ultra (miro / 24122RKC7C) 收编自coolapk@陈情安"
     "sm8475/xiaomi-mayfly"   = "Xiaomi 12S (mayfly / L3S) [不支持NO_AVB伪回锁]"
@@ -2941,6 +2942,12 @@ $NightlyDeviceDefs = @(
         ProductTag = "ONYX"
         Aliases    = @("onyx", "25053RT47C", "Redmi Turbo 4 Pro", "xiaomi-onyx")
         Note       = "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #9)"
+    },
+    [PSCustomObject]@{
+        Spec       = "sm8550/xiaomi-socrates"
+        ProductTag = "SOCRATES"
+        Aliases    = @("socrates", "22127RK46C", "Redmi K60 Pro", "xiaomi-socrates")
+        Note       = "社区适配 (合作者:coolapk@小鑫不会玩机呀，参考仓库: https://github.com/xiaoxin-creator/k60pro-pabl-fb，SM8550，上游收录 Nightly/正式版后自动解锁在线下载，当前可配 -LocalPablImg 导入自建镜像)"
     },
     [PSCustomObject]@{
         Spec       = "sm8550/xiaomi-vermeer"
@@ -2996,6 +3003,11 @@ $DeviceSpecialNotes = @{
     "sm8735/xiaomi-onyx" = @(
         "1. NO_AVB 伪回锁运行环境须使用兼容旧版官方签名 abl（如 OS3.0.11.0.WOLCNXM / 3.0.306.0），本脚本支持从小米官方 CDN 流式按需提取对应旧版 abl/xbl（仅约 704 KiB），下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入（请先核对 ARB）。",
         "2. 请务必确认当前活动槽位为 _a；切勿在小米机型原厂 Fastboot 下盲目执行 fastboot --set-active=a！"
+    )
+    "sm8550/xiaomi-socrates" = @(
+        "1. 仅适用于 Redmi K60 Pro (socrates / 22127RK46C / SM8550)，切勿用于 K60 / K60E / K60 至尊版！适配来源：合作者 coolapk@小鑫不会玩机呀 (https://github.com/xiaoxin-creator/k60pro-pabl-fb)。",
+        "2. 实机验证基线为 OS3.0.304.0.WMKCNXM (Android 16，256 GB，A 槽，anti=1)，须配用 OS3.0.4.0.VMKCNXM 官方签名旧版 abl（本脚本支持从小米官方 CDN 流式按需提取 OS3.0.4.0.VMKCNXM 旧版 abl/xbl，仅约 651 KiB，下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入）。",
+        "3. 重要提醒：切勿执行任何真实回锁命令 (oem lock / flashing lock)；当前 K60 Pro 电池电压上报未完全适配，切勿在 PABL-FB 菜单长时间停留充电。若原数据在解锁 ORANGE 态初始化，首次切入 NO_AVB 可能需要清空 metadata/userdata 重建数据，请提前备份个人资料。"
     )
     "sm8550/xiaomi-vermeer" = @(
         "1. 仅适用于 Redmi K70 (vermeer / 23113RKC6C / SM8550)，切勿用于 K70 Pro / K70E / K70 至尊版！适配来源：合作者 coolapk@小鑫不会玩机呀 (https://github.com/WASDDestroy/post-abl-fastboot/pull/18)。",
@@ -3058,6 +3070,12 @@ $XiaomiOldAblXblCatalog = @{
         RelPath = "OS3.0.11.0.WPYCNXM/piano-ota_full-OS3.0.11.0.WPYCNXM-user-16.0-1491cbf14d.zip"
         Abl     = [PSCustomObject]@{ Offset = [long]344028;     Length = [long]317388; Size = [long]335872;  Sha256 = "01b973c13113b678bc04fb1c122e742fbfc41ba94939bb3bda248d661e4538cb" }
         Xbl     = [PSCustomObject]@{ Offset = [long]9713482161; Length = [long]407388; Size = [long]1191936; Sha256 = "886be892e0b91c35ea237a32530582a9b6025645dd8333b18bab3ca35c56fb92" }
+    }
+    "socrates" = [PSCustomObject]@{
+        Version = "OS3.0.4.0.VMKCNXM"
+        RelPath = "OS3.0.4.0.VMKCNXM/socrates-ota_full-OS3.0.4.0.VMKCNXM-user-15.0-6f309b083f.zip"
+        Abl     = [PSCustomObject]@{ Offset = [long]264411;     Length = [long]226952; Size = [long]233472;  Sha256 = "b76e4eebfe99bb4905d5567dc862873e6796a5ae7478eedb4b7f9dbc694267a3" }
+        Xbl     = [PSCustomObject]@{ Offset = [long]6955738250; Length = [long]439172; Size = [long]1200128; Sha256 = "591c6833131b175c6196b5d92bb715f4863cd31b89ea7f3041f21feb001c5dbf" }
     }
     "vermeer" = [PSCustomObject]@{
         Version = "OS3.0.9.0.WNKCNXM"

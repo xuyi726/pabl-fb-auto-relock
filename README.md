@@ -2,7 +2,7 @@
 
 > **原作者**：coolapk@WASD_Destroy（上游开源项目：[WASDDestroy/post-abl-fastboot](https://github.com/WASDDestroy/post-abl-fastboot)）  
 > **二改及封装自动化脚本**：coolapk@許憶（本项目：[xuyi726/pabl-fb-auto-relock](https://github.com/xuyi726/pabl-fb-auto-relock)）  
-> **合作者**：coolapk@小鑫不会玩机呀（GitHub：[xiaoxin-creator](https://github.com/xiaoxin-creator)，Redmi K70 `vermeer` SM8550 适配与上游 [PR #18](https://github.com/WASDDestroy/post-abl-fastboot/pull/18) 作者）  
+> **合作者**：coolapk@小鑫不会玩机呀（GitHub：[xiaoxin-creator](https://github.com/xiaoxin-creator)，Redmi K70 `vermeer` [PR #18](https://github.com/WASDDestroy/post-abl-fastboot/pull/18) 与 Redmi K60 Pro `socrates` [k60pro-pabl-fb](https://github.com/xiaoxin-creator/k60pro-pabl-fb) SM8550 适配作者）  
 > **Redmi K80 Pro (`miro`) 适配参考**：收编自 coolapk@陈情安（参考仓库：[zhangtielei1-alt/redmi-k80-pro-pabl-fb](https://github.com/zhangtielei1-alt/redmi-k80-pro-pabl-fb)）  
 >
 > **此脚本已在 GitHub 开源！如您是收费获取的，请立刻找对方全额退款并拉黑！**  
@@ -48,6 +48,7 @@
 | `sm8750/xiaomi-annibale` | Redmi K90 / POCO F8 Pro（`annibale` / `2510DRK44C` / `2510DPC44G`） | SM8750 | **支持（上游 Nightly 优先）** | 优先拉取上游 `nightly`（PR #7）；支持流式提取 `OS3.0.24.0.WPKCNXM` 旧版 `abl`/`xbl` |
 | `sm8750/xiaomi-bixi` | Xiaomi MIX Flip 2（`bixi` / `O8` / `2505APX7BC` / `2505APX7BG`） | SM8750 | **支持（上游 Nightly 优先）** | 优先拉取上游 `nightly`（PR #15）；`OS4.0.4.0.XOHCNXM` 须配 `OS3.0.6.0.WOHCNXM` 官方 `abl`/`xbl`（支持官方 CDN 流式提取）；折叠屏进菜单须展开内屏 |
 | `sm8735/xiaomi-onyx` | Redmi Turbo 4 Pro（`onyx` / `25053RT47C`） | SM8735 | **支持（上游 Nightly 优先）** | 优先拉取上游 `nightly`（PR #9）；须配 `OS3.0.11.0.WOLCNXM` (`3.0.306.0`) 官方 `abl`/`xbl`（支持官方 CDN 流式提取），注意 A 槽 |
+| `sm8550/xiaomi-socrates` | Redmi K60 Pro（`socrates` / `22127RK46C`）合作者:coolapk@小鑫不会玩机呀 | SM8550 | **支持（社区适配 / 本地自建镜像）** | 合作者 coolapk@小鑫不会玩机呀 适配（参考仓库：[xiaoxin-creator/k60pro-pabl-fb](https://github.com/xiaoxin-creator/k60pro-pabl-fb)，基线 `OS3.0.304.0.WMKCNXM` / 256 GB / A 槽）；上游收录 Nightly/正式版后自动解锁在线下载，当前可用 `-LocalPablImg` / `--local-img` 导入自建 `uefi_socrates_nosb_v4.img` / `socrates_fakelock.img`；已支持官方 CDN 流式提取 `OS3.0.4.0.VMKCNXM` 旧版 `abl`/`xbl`（仅约 651 KiB），注意仅限 K60 Pro 且勿执行真实回锁命令 |
 | `sm8550/xiaomi-vermeer` | Redmi K70（`vermeer` / `23113RKC6C`）合作者:coolapk@小鑫不会玩机呀 | SM8550 | **支持（PR #18 待合入 / 本地自建镜像）** | 合作者 coolapk@小鑫不会玩机呀 适配（上游 [PR #18](https://github.com/WASDDestroy/post-abl-fastboot/pull/18)，基线 `OS3.0.308.0.WNKCNXM`）；合入 Nightly 或正式版后自动解锁在线下载，合入前可用 `-LocalPablImg` / `--local-img` 导入自建 `uefi_vermeer_nosb_v4.img`；已支持官方 CDN 流式提取 `OS3.0.9.0.WNKCNXM` 旧版 `abl`/`xbl`（仅约 651 KiB），注意仅限 K70 且勿执行真实回锁命令 |
 | `sm8475/xiaomi-mayfly` | Xiaomi 12S（`mayfly` / `2206123SC` / `L3S`） | SM8475 | **不支持** | 官方仅支持 AVB2 透传参考实现，本脚本已强制拦截 NO_AVB 操作 |
 
@@ -61,7 +62,7 @@
 3. 推荐使用**开机已 Root + 开启 USB 调试（ADB）**模式连接电脑（并在 KernelSU / SukiSU / Magisk / APatch 中授予 Shell Root 权限）；同时也兼容已解锁 Bootloader 的 **Fastboot 模式**。
 4. （可选离线工具包）如果你已有 Google 官方 `platform-tools`，可直接放到脚本同目录的 `platform-tools\`（Windows）或 `platform-tools-mac/`（macOS）下；没有的话脚本会自动从 Google 官方下载配置。
 
-5. （旧版 `abl`/`xbl` 官方 CDN 流式提取与可选离线目录）本仓库**不存放任何高通或小米闭源固件二进制**。针对全部 10 款小米机型（`annibale`、`bixi`、`dada`、`haotian`、`miro`、`onyx`、`piano`、`vermeer`、`warsaw`、`xuanyuan`），识别设备后脚本会主动询问 `是否通过Fastboot刷入对应设备的旧abl和旧xbl(2026年2月补丁后必须刷入)(Y/N)`；选择 `Y` 后，脚本直接通过 HTTP 206 Range 从小米官方多线 CDN 流式拉取对应旧版全量包中的 `abl` 与 `xbl` 区块（每机型合计仅约 650~710 KiB，无需下载 8~9 GB 整包），在本地原生解压并强校验 SHA-256 与 ELF 魔数，随后自动切换 Fastboot 刷入旧 `abl` 与 `xbl` 并续接下一步（如需离线自定义版本，也可手动放入 `old_abl_xbl/<设备代号>/abl_old_<代号>.img` 与 `xbl_old_<代号>.img`，脚本会优先使用本地文件）。
+5. （旧版 `abl`/`xbl` 官方 CDN 流式提取与可选离线目录）本仓库**不存放任何高通或小米闭源固件二进制**。针对全部 11 款小米机型（`annibale`、`bixi`、`dada`、`haotian`、`miro`、`onyx`、`piano`、`socrates`、`vermeer`、`warsaw`、`xuanyuan`），识别设备后脚本会主动询问 `是否通过Fastboot刷入对应设备的旧abl和旧xbl(2026年2月补丁后必须刷入)(Y/N)`；选择 `Y` 后，脚本直接通过 HTTP 206 Range 从小米官方多线 CDN 流式拉取对应旧版全量包中的 `abl` 与 `xbl` 区块（每机型合计仅约 650~710 KiB，无需下载 8~9 GB 整包），在本地原生解压并强校验 SHA-256 与 ELF 魔数，随后自动切换 Fastboot 刷入旧 `abl` 与 `xbl` 并续接下一步（如需离线自定义版本，也可手动放入 `old_abl_xbl/<设备代号>/abl_old_<代号>.img` 与 `xbl_old_<代号>.img`，脚本会优先使用本地文件）。
 
 ### Windows 电脑（无需安装 Python）
 1. 下载并**完整解压**本仓库压缩包（不要直接在压缩包内双击，也不要只单独复制 `.bat`）。
