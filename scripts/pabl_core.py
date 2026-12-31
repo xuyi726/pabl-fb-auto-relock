@@ -139,20 +139,6 @@ NIGHTLY_DEVICES = [
         "aliases": ["onyx", "25053RT47C", "Redmi Turbo 4 Pro", "xiaomi-onyx"],
         "note": "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #9)",
     },
-    {
-        "spec": "sm8550/xiaomi-socrates",
-        "productTag": "SOCRATES",
-        "display": DEVICE_DISPLAY_NAMES["sm8550/xiaomi-socrates"],
-        "aliases": ["socrates", "22127RK46C", "Redmi K60 Pro", "xiaomi-socrates"],
-        "note": "社区适配 (合作者:coolapk@小鑫不会玩机呀，参考仓库: https://github.com/xiaoxin-creator/k60pro-pabl-fb，SM8550，上游收录 Nightly/正式版后自动解锁在线下载，当前可配 --local-img 导入自建镜像)",
-    },
-    {
-        "spec": "sm8550/xiaomi-vermeer",
-        "productTag": "VERMEER",
-        "display": DEVICE_DISPLAY_NAMES["sm8550/xiaomi-vermeer"],
-        "aliases": ["vermeer", "23113RKC6C", "Redmi K70", "xiaomi-vermeer"],
-        "note": "上游 PR #18 (合作者:coolapk@小鑫不会玩机呀，SM8550，合入 Nightly/正式版后自动解锁在线下载，当前可配 --local-img 导入自建镜像)",
-    },
 ]
 
 COMMUNITY_SUPPORTED_DEVICES = [
@@ -168,6 +154,32 @@ COMMUNITY_SUPPORTED_DEVICES = [
         "display": DEVICE_DISPLAY_NAMES["sm8750/xiaomi-miro"],
         "aliases": ["miro", "24122RKC7C", "24122RKC7G", "Redmi K80 Pro", "POCO F7 Ultra", "xiaomi-miro"],
         "note": "收编自coolapk@陈情安 (参考仓库: https://github.com/zhangtielei1-alt/redmi-k80-pro-pabl-fb)",
+    },
+    {
+        "spec": "sm8550/xiaomi-socrates",
+        "version": "k70-k60-pabl-20261231",
+        "imgUrl": "https://github.com/xiaoxin-creator/k60pro-pabl-fb/releases/download/k70-k60-pabl-20261231/socrates_fakelock.img",
+        "imgFileName": "socrates_fakelock.img",
+        "extractZipEntry": "",
+        "rangeStart": -1,
+        "rangeEnd": -1,
+        "sha256": "ff0bdf12f100f1d503ef7b82e88852e9e4637766a2c5cfd6e64a0d962b7e9f18",
+        "display": DEVICE_DISPLAY_NAMES["sm8550/xiaomi-socrates"],
+        "aliases": ["socrates", "22127RK46C", "Redmi K60 Pro", "xiaomi-socrates"],
+        "note": "合作者:coolapk@小鑫不会玩机呀 (Release: https://github.com/xiaoxin-creator/k60pro-pabl-fb/releases/tag/k70-k60-pabl-20261231)",
+    },
+    {
+        "spec": "sm8550/xiaomi-vermeer",
+        "version": "k70-k60-pabl-20261231",
+        "imgUrl": "https://github.com/xiaoxin-creator/k60pro-pabl-fb/releases/download/k70-k60-pabl-20261231/vermeer_fakelock.img",
+        "imgFileName": "vermeer_fakelock.img",
+        "extractZipEntry": "",
+        "rangeStart": -1,
+        "rangeEnd": -1,
+        "sha256": "20294adf371624ff4abd3bd5405c9d77d0f7e9716c1211a8a3d6c4a5c3367826",
+        "display": DEVICE_DISPLAY_NAMES["sm8550/xiaomi-vermeer"],
+        "aliases": ["vermeer", "23113RKC6C", "Redmi K70", "xiaomi-vermeer"],
+        "note": "合作者:coolapk@小鑫不会玩机呀 (PR #18 / Release: https://github.com/xiaoxin-creator/k60pro-pabl-fb/releases/tag/k70-k60-pabl-20261231)",
     },
 ]
 

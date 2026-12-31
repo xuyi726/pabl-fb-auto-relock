@@ -2942,22 +2942,10 @@ $NightlyDeviceDefs = @(
         ProductTag = "ONYX"
         Aliases    = @("onyx", "25053RT47C", "Redmi Turbo 4 Pro", "xiaomi-onyx")
         Note       = "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #9)"
-    },
-    [PSCustomObject]@{
-        Spec       = "sm8550/xiaomi-socrates"
-        ProductTag = "SOCRATES"
-        Aliases    = @("socrates", "22127RK46C", "Redmi K60 Pro", "xiaomi-socrates")
-        Note       = "社区适配 (合作者:coolapk@小鑫不会玩机呀，参考仓库: https://github.com/xiaoxin-creator/k60pro-pabl-fb，SM8550，上游收录 Nightly/正式版后自动解锁在线下载，当前可配 -LocalPablImg 导入自建镜像)"
-    },
-    [PSCustomObject]@{
-        Spec       = "sm8550/xiaomi-vermeer"
-        ProductTag = "VERMEER"
-        Aliases    = @("vermeer", "23113RKC6C", "Redmi K70", "xiaomi-vermeer")
-        Note       = "上游 PR #18 (合作者:coolapk@小鑫不会玩机呀，SM8550，合入 Nightly/正式版后自动解锁在线下载，当前可配 -LocalPablImg 导入自建镜像)"
     }
 )
 
-# 社区已完成真机反馈并发布公开 GitHub Release 的扩展支持机型（若上游官方 update.json 后续收录同机型则自动优先上游）
+# 社区已完成真机反馈并发布公开 GitHub Release 的扩展支持机型（若上游官方 update.json 或 Nightly 后续收录同机型则自动优先上游）
 $CommunitySupportedDevices = @(
     [PSCustomObject]@{
         Spec            = "sm8750/xiaomi-miro"
@@ -2970,6 +2958,30 @@ $CommunitySupportedDevices = @(
         Sha256          = "9569033598f1119514e83ee75a0efd20b1ea11bfa434e56aaa2f2d6f0b4243e7"
         Aliases         = @("miro", "24122RKC7C", "24122RKC7G", "Redmi K80 Pro", "POCO F7 Ultra", "xiaomi-miro")
         Note            = "收编自coolapk@陈情安 (参考仓库: https://github.com/zhangtielei1-alt/redmi-k80-pro-pabl-fb)"
+    },
+    [PSCustomObject]@{
+        Spec            = "sm8550/xiaomi-socrates"
+        Version         = "k70-k60-pabl-20261231"
+        ImgUrl          = "https://github.com/xiaoxin-creator/k60pro-pabl-fb/releases/download/k70-k60-pabl-20261231/socrates_fakelock.img"
+        ImgFileName     = "socrates_fakelock.img"
+        ExtractZipEntry = ""
+        RangeStart      = [long]-1
+        RangeEnd        = [long]-1
+        Sha256          = "ff0bdf12f100f1d503ef7b82e88852e9e4637766a2c5cfd6e64a0d962b7e9f18"
+        Aliases         = @("socrates", "22127RK46C", "Redmi K60 Pro", "xiaomi-socrates")
+        Note            = "合作者:coolapk@小鑫不会玩机呀 (Release: https://github.com/xiaoxin-creator/k60pro-pabl-fb/releases/tag/k70-k60-pabl-20261231)"
+    },
+    [PSCustomObject]@{
+        Spec            = "sm8550/xiaomi-vermeer"
+        Version         = "k70-k60-pabl-20261231"
+        ImgUrl          = "https://github.com/xiaoxin-creator/k60pro-pabl-fb/releases/download/k70-k60-pabl-20261231/vermeer_fakelock.img"
+        ImgFileName     = "vermeer_fakelock.img"
+        ExtractZipEntry = ""
+        RangeStart      = [long]-1
+        RangeEnd        = [long]-1
+        Sha256          = "20294adf371624ff4abd3bd5405c9d77d0f7e9716c1211a8a3d6c4a5c3367826"
+        Aliases         = @("vermeer", "23113RKC6C", "Redmi K70", "xiaomi-vermeer")
+        Note            = "合作者:coolapk@小鑫不会玩机呀 (PR #18 / Release: https://github.com/xiaoxin-creator/k60pro-pabl-fb/releases/tag/k70-k60-pabl-20261231)"
     }
 )
 
@@ -3007,12 +3019,14 @@ $DeviceSpecialNotes = @{
     "sm8550/xiaomi-socrates" = @(
         "1. 仅适用于 Redmi K60 Pro (socrates / 22127RK46C / SM8550)，切勿用于 K60 / K60E / K60 至尊版！适配来源：合作者 coolapk@小鑫不会玩机呀 (https://github.com/xiaoxin-creator/k60pro-pabl-fb)。",
         "2. 实机验证基线为 OS3.0.304.0.WMKCNXM (Android 16，256 GB，A 槽，anti=1)，须配用 OS3.0.4.0.VMKCNXM 官方签名旧版 abl（本脚本支持从小米官方 CDN 流式按需提取 OS3.0.4.0.VMKCNXM 旧版 abl/xbl，仅约 651 KiB，下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入）。",
-        "3. 重要提醒：切勿执行任何真实回锁命令 (oem lock / flashing lock)；当前 K60 Pro 电池电压上报未完全适配，切勿在 PABL-FB 菜单长时间停留充电。若原数据在解锁 ORANGE 态初始化，首次切入 NO_AVB 可能需要清空 metadata/userdata 重建数据，请提前备份个人资料。"
+        "3. 固件镜像在运行时直接从合作者 GitHub Release (k70-k60-pabl-20261231) 自动拉取 socrates_fakelock.img 并执行 SHA-256 + ARMd/_FVH + pabl_fb.device=sm8550/xiaomi-socrates 三重校验（也可通过 -LocalPablImg 指定自建镜像）。",
+        "4. 重要提醒：切勿执行任何真实回锁命令 (oem lock / flashing lock)；当前 K60 Pro 电池电压上报未完全适配，切勿在 PABL-FB 菜单长时间停留充电。若原数据在解锁 ORANGE 态初始化，首次切入 NO_AVB 可能需要清空 metadata/userdata 重建数据，请提前备份个人资料。"
     )
     "sm8550/xiaomi-vermeer" = @(
         "1. 仅适用于 Redmi K70 (vermeer / 23113RKC6C / SM8550)，切勿用于 K70 Pro / K70E / K70 至尊版！适配来源：合作者 coolapk@小鑫不会玩机呀 (https://github.com/WASDDestroy/post-abl-fastboot/pull/18)。",
         "2. 实机验证基线为 OS3.0.308.0.WNKCNXM (Android 16，A 槽，anti=1)，须配用 OS3.0.9.0.WNKCNXM 官方签名旧版 abl（本脚本支持从小米官方 CDN 流式按需提取 OS3.0.9.0.WNKCNXM 旧版 abl/xbl，仅约 651 KiB，下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入）。",
-        "3. 重要提醒：切勿在原厂 Fastboot 直接刷未展开的 GPT4 或执行任何真实回锁命令 (oem lock / flashing lock)；推荐直接走本脚本开机 Root (ADB) 模式实时读取本机展开后的 LUN4 GPT4。若原数据是在解锁 ORANGE 态初始化的，首次切入 NO_AVB 可能需要清空 metadata/userdata 重建数据，请提前备份个人资料。"
+        "3. 固件镜像在运行时直接从合作者 GitHub Release (k70-k60-pabl-20261231) 自动拉取 vermeer_fakelock.img 并执行 SHA-256 + ARMd/_FVH + pabl_fb.device=sm8550/xiaomi-vermeer 三重校验（也可通过 -LocalPablImg 指定自建镜像）。",
+        "4. 重要提醒：切勿在原厂 Fastboot 直接刷未展开的 GPT4 或执行任何真实回锁命令 (oem lock / flashing lock)；推荐直接走本脚本开机 Root (ADB) 模式实时读取本机展开后的 LUN4 GPT4。若原数据是在解锁 ORANGE 态初始化的，首次切入 NO_AVB 可能需要清空 metadata/userdata 重建数据，请提前备份个人资料。"
     )
     "sm8750/xiaomi-miro" = @(
         "1. 本机型适配收编自 coolapk@陈情安（仓库 https://github.com/zhangtielei1-alt/redmi-k80-pro-pabl-fb），2026-12-30 已有社区真机实测成功反馈（样本有限，首次使用仍建议先备份并优先尝试 fastboot boot）。",

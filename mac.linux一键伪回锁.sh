@@ -791,12 +791,14 @@ print_device_special_notes() {
         sm8550/xiaomi-socrates)
             printf "${C_YELLOW}  1. 仅适用于 Redmi K60 Pro (socrates / 22127RK46C / SM8550)，切勿用于 K60 / K60E / K60 至尊版！适配来源：合作者 coolapk@小鑫不会玩机呀 (https://github.com/xiaoxin-creator/k60pro-pabl-fb)。${C_RESET}\n"
             printf "${C_YELLOW}  2. 实机验证基线为 OS3.0.304.0.WMKCNXM (Android 16，256 GB，A 槽，anti=1)，须配用 OS3.0.4.0.VMKCNXM 官方签名旧版 abl（本脚本支持从小米官方 CDN 流式按需提取 OS3.0.4.0.VMKCNXM 旧版 abl/xbl，仅约 651 KiB，下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入）。${C_RESET}\n"
-            printf "${C_YELLOW}  3. 重要提醒：切勿执行任何真实回锁命令 (oem lock / flashing lock)；当前 K60 Pro 电池电压上报未完全适配，切勿在 PABL-FB 菜单长时间停留充电。若原数据在解锁 ORANGE 态初始化，首次切入 NO_AVB 可能需要清空 metadata/userdata 重建数据，请提前备份个人资料。${C_RESET}\n"
+            printf "${C_YELLOW}  3. 固件镜像在运行时直接从合作者 GitHub Release (k70-k60-pabl-20261231) 自动拉取 socrates_fakelock.img 并执行 SHA-256 + ARMd/_FVH + pabl_fb.device=sm8550/xiaomi-socrates 三重校验（也可通过 --local-img 指定自建镜像）。${C_RESET}\n"
+            printf "${C_YELLOW}  4. 重要提醒：切勿执行任何真实回锁命令 (oem lock / flashing lock)；当前 K60 Pro 电池电压上报未完全适配，切勿在 PABL-FB 菜单长时间停留充电。若原数据在解锁 ORANGE 态初始化，首次切入 NO_AVB 可能需要清空 metadata/userdata 重建数据，请提前备份个人资料。${C_RESET}\n"
             ;;
         sm8550/xiaomi-vermeer)
             printf "${C_YELLOW}  1. 仅适用于 Redmi K70 (vermeer / 23113RKC6C / SM8550)，切勿用于 K70 Pro / K70E / K70 至尊版！适配来源：合作者 coolapk@小鑫不会玩机呀 (https://github.com/WASDDestroy/post-abl-fastboot/pull/18)。${C_RESET}\n"
             printf "${C_YELLOW}  2. 实机验证基线为 OS3.0.308.0.WNKCNXM (Android 16，A 槽，anti=1)，须配用 OS3.0.9.0.WNKCNXM 官方签名旧版 abl（本脚本支持从小米官方 CDN 流式按需提取 OS3.0.9.0.WNKCNXM 旧版 abl/xbl，仅约 651 KiB，下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入）。${C_RESET}\n"
-            printf "${C_YELLOW}  3. 重要提醒：切勿在原厂 Fastboot 直接刷未展开的 GPT4 或执行任何真实回锁命令 (oem lock / flashing lock)；推荐直接走本脚本开机 Root (ADB) 模式实时读取本机展开后的 LUN4 GPT4。若原数据是在解锁 ORANGE 态初始化的，首次切入 NO_AVB 可能需要清空 metadata/userdata 重建数据，请提前备份个人资料。${C_RESET}\n"
+            printf "${C_YELLOW}  3. 固件镜像在运行时直接从合作者 GitHub Release (k70-k60-pabl-20261231) 自动拉取 vermeer_fakelock.img 并执行 SHA-256 + ARMd/_FVH + pabl_fb.device=sm8550/xiaomi-vermeer 三重校验（也可通过 --local-img 指定自建镜像）。${C_RESET}\n"
+            printf "${C_YELLOW}  4. 重要提醒：切勿在原厂 Fastboot 直接刷未展开的 GPT4 或执行任何真实回锁命令 (oem lock / flashing lock)；推荐直接走本脚本开机 Root (ADB) 模式实时读取本机展开后的 LUN4 GPT4。若原数据是在解锁 ORANGE 态初始化的，首次切入 NO_AVB 可能需要清空 metadata/userdata 重建数据，请提前备份个人资料。${C_RESET}\n"
             ;;
         sm8750/xiaomi-miro)
             printf "${C_YELLOW}  1. 本机型适配收编自 coolapk@陈情安（仓库 https://github.com/zhangtielei1-alt/redmi-k80-pro-pabl-fb），2026-12-30 已有社区真机实测成功反馈（样本有限，首次使用仍建议先备份并优先尝试 fastboot boot）。${C_RESET}\n"
