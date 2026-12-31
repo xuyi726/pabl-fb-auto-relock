@@ -13,7 +13,8 @@ param(
     [switch]$FlashAblXbl,
     [switch]$DryRun,
     [string]$MirrorPrefix = "",
-    [string]$Serial = ""
+    [string]$Serial = "",
+    [string]$LocalPablImg = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +26,8 @@ $WindowTitleText = "原作者coolapk@WASD_Destroy 二改及封装自动化脚本
 $RepoUrl         = "https://github.com/xuyi726/pabl-fb-auto-relock"
 $UpstreamRepoUrl = "https://github.com/WASDDestroy/post-abl-fastboot"
 $UpdateJsonUrl   = "https://raw.githubusercontent.com/WASDDestroy/post-abl-fastboot/main/update.json"
+$NightlyBaseUrl  = "https://github.com/WASDDestroy/post-abl-fastboot/releases/download/nightly"
+$NightlySumsUrl  = "$NightlyBaseUrl/SHA256SUMS.txt"
 
 try {
     [Console]::InputEncoding  = [System.Text.UTF8Encoding]::new($false)
@@ -54,11 +57,12 @@ function Set-ScriptWindowTitle {
 
 Set-ScriptWindowTitle -Title $WindowTitleText
 
-$ScriptDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
-$RootDir     = Split-Path -Parent $ScriptDir
-$ToolsDir    = Join-Path $RootDir "platform-tools"
-$DownloadDir = Join-Path $RootDir "downloads"
-$BackupsRoot = Join-Path $RootDir "backups"
+$ScriptDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RootDir      = Split-Path -Parent $ScriptDir
+$ToolsDir     = Join-Path $RootDir "platform-tools"
+$DownloadDir  = Join-Path $RootDir "downloads"
+$BackupsRoot  = Join-Path $RootDir "backups"
+$OldAblXblDir = Join-Path $RootDir "old_abl_xbl"
 
 New-Item -ItemType Directory -Force -Path $DownloadDir | Out-Null
 New-Item -ItemType Directory -Force -Path $BackupsRoot | Out-Null
@@ -115,8 +119,10 @@ function Write-Err {
 $PablCSharpCode = @'
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -209,6 +215,172 @@ namespace PablAutoRelock
             for (int i = 0; i < count; i++)
                 if (buf[offset + i] != 0) return false;
             return true;
+        }
+
+        public static bool RawDeflateFileToFile(string srcPath, string dstPath, out string err)
+        {
+            err = "";
+            try
+            {
+                using (FileStream fsIn = File.OpenRead(srcPath))
+                using (DeflateStream ds = new DeflateStream(fsIn, CompressionMode.Decompress))
+                using (FileStream fsOut = File.Create(dstPath))
+                {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = ds.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        fsOut.Write(buf, 0, n);
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message;
+                return false;
+            }
+        }
+
+        public static int DownloadFileWithProgress(string url, string outFile, int connectTimeoutMs, int stallTimeoutMs, long rangeStart, long rangeEnd, int minSpeedKbps, out string err)
+        {
+            err = "";
+            string curUrl = url;
+            HttpWebResponse resp = null;
+            try
+            {
+                for (int hop = 0; hop < 6; hop++)
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(curUrl);
+                    req.Method = "GET";
+                    req.UserAgent = "pabl-fb-auto-relock/3.0.6";
+                    req.Timeout = connectTimeoutMs;
+                    req.ReadWriteTimeout = stallTimeoutMs;
+                    req.AllowAutoRedirect = false;
+                    req.AutomaticDecompression = DecompressionMethods.None;
+                    if (rangeStart >= 0 && rangeEnd >= rangeStart)
+                    {
+                        req.AddRange(rangeStart, rangeEnd);
+                    }
+
+                    HttpWebResponse r;
+                    try
+                    {
+                        r = (HttpWebResponse)req.GetResponse();
+                    }
+                    catch (WebException wex)
+                    {
+                        if (wex.Response is HttpWebResponse)
+                        {
+                            r = (HttpWebResponse)wex.Response;
+                            int sc = (int)r.StatusCode;
+                            if (sc >= 300 && sc < 400)
+                            {
+                                string loc = r.Headers["Location"];
+                                r.Close();
+                                if (string.IsNullOrEmpty(loc)) { err = "HTTP " + sc + " 缺少重定向地址"; return sc; }
+                                curUrl = new Uri(new Uri(curUrl), loc).AbsoluteUri;
+                                continue;
+                            }
+                            r.Close();
+                            err = "HTTP " + sc + " " + wex.Message;
+                            return sc;
+                        }
+                        err = wex.Message;
+                        return -1;
+                    }
+
+                    int code = (int)r.StatusCode;
+                    if (code >= 300 && code < 400)
+                    {
+                        string loc = r.Headers["Location"];
+                        r.Close();
+                        if (string.IsNullOrEmpty(loc)) { err = "HTTP " + code + " 缺少重定向地址"; return code; }
+                        curUrl = new Uri(new Uri(curUrl), loc).AbsoluteUri;
+                        continue;
+                    }
+                    resp = r;
+                    break;
+                }
+
+                if (resp == null)
+                {
+                    err = "重定向次数过多";
+                    return -1;
+                }
+
+                int finalCode = (int)resp.StatusCode;
+                if (finalCode != 200 && finalCode != 206)
+                {
+                    err = "HTTP " + finalCode;
+                    return finalCode;
+                }
+
+                long total = resp.ContentLength;
+                if (total <= 0 && rangeStart >= 0 && rangeEnd >= rangeStart && finalCode == 206)
+                {
+                    total = rangeEnd - rangeStart + 1;
+                }
+
+                Stopwatch sw = Stopwatch.StartNew();
+                long lastPrintMs = -1000;
+                long received = 0;
+                bool printedProgress = false;
+
+                using (Stream rs = resp.GetResponseStream())
+                using (FileStream fs = File.Create(outFile))
+                {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        fs.Write(buf, 0, n);
+                        received += n;
+                        long ms = sw.ElapsedMilliseconds;
+                        if (ms - lastPrintMs >= 300)
+                        {
+                            double sec = Math.Max(0.1, ms / 1000.0);
+                            double mbps = (received / 1048576.0) / sec;
+                            if (total > 0)
+                            {
+                                double pct = Math.Min(100.0, received * 100.0 / total);
+                                Console.Write(string.Format("\r  [下载进度] {0:F2} / {1:F2} MiB ({2:F1}%) - {3:F2} MB/s   ",
+                                    received / 1048576.0, total / 1048576.0, pct, mbps));
+                            }
+                            else
+                            {
+                                Console.Write(string.Format("\r  [下载进度] {0:F2} MiB - {1:F2} MB/s   ",
+                                    received / 1048576.0, mbps));
+                            }
+                            printedProgress = true;
+                            lastPrintMs = ms;
+                        }
+                        if (minSpeedKbps > 0 && ms > 10000 && received < (long)(ms * minSpeedKbps))
+                        {
+                            if (printedProgress) Console.WriteLine();
+                            err = "当前节点下载过慢 (<" + minSpeedKbps + " KB/s)，自动切换下一节点";
+                            return -2;
+                        }
+                    }
+                }
+                if (printedProgress)
+                {
+                    double sec = Math.Max(0.05, sw.ElapsedMilliseconds / 1000.0);
+                    double mbps = (received / 1048576.0) / sec;
+                    Console.WriteLine(string.Format("\r  [下载进度] {0:F2} MiB (100.0%) - {1:F2} MB/s      ",
+                        received / 1048576.0, mbps));
+                }
+                return finalCode;
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message;
+                return -1;
+            }
+            finally
+            {
+                if (resp != null) resp.Close();
+            }
         }
 
         public static uint ReadLe32(byte[] b, int off)
@@ -1032,6 +1204,24 @@ namespace PablAutoRelock
             return both;
         }
 
+        private static bool IsRecoverableNoAvbInputError(string err)
+        {
+            return err == "xbmeta_a 不可使用 VBMETA_ACTIVE_TYPE_GUID。"
+                || err == "活动槽为 a，但 vbmeta_b 未设为 INACTIVE_TYPE_GUID。"
+                || err == "活动槽为 b，但 vbmeta_b 为 INACTIVE_TYPE_GUID。";
+        }
+
+        private static List<string> FilterHardInputErrors(GptVerifyResult vr)
+        {
+            List<string> hard = new List<string>();
+            for (int i = 0; i < vr.Errors.Count; i++)
+            {
+                if (!(vr.Layout == "noavb-rename" && IsRecoverableNoAvbInputError(vr.Errors[i])))
+                    hard.Add(vr.Errors[i]);
+            }
+            return hard;
+        }
+
         public static GptPatchPlanResult ProcessLiveGpt(string liveMainPath, string liveBakPath, string outDir, string mode)
         {
             GptPatchPlanResult res = new GptPatchPlanResult();
@@ -1044,10 +1234,12 @@ namespace PablAutoRelock
 
                 GptVerifyResult vm = Verify(mainGpt, "any", "any");
                 GptVerifyResult vb = Verify(bakGpt, "any", "any");
-                if (!vm.Ok || !vb.Ok)
+                List<string> hardMain = FilterHardInputErrors(vm);
+                List<string> hardBak = FilterHardInputErrors(vb);
+                if (hardMain.Count > 0 || hardBak.Count > 0)
                 {
-                    List<string> errs = new List<string>(vm.Errors);
-                    foreach (string e in vb.Errors) errs.Add("backup: " + e);
+                    List<string> errs = new List<string>(hardMain);
+                    foreach (string e in hardBak) errs.Add("backup: " + e);
                     res.Ok = false;
                     res.Error = "真机当前 LUN4 GPT 自检未通过，拒绝修改: " + string.Join("; ", errs.ToArray());
                     return res;
@@ -1091,16 +1283,9 @@ namespace PablAutoRelock
                 string expectLayout;
                 if (mode == "noavb-rename")
                 {
-                    if (vm.Layout == "noavb-rename")
-                    {
-                        renamed = new List<string>();
-                        expectLayout = "noavb-rename";
-                    }
-                    else
-                    {
-                        renamed = ApplyNoAvbRename(work);
-                        expectLayout = "noavb-rename";
-                    }
+                    // 即使已是 noavb-rename 也执行一次幂等归一化，自动修复系统切槽后残留的 vbmeta_b / xbmeta_a TypeGUID 错位
+                    renamed = ApplyNoAvbRename(work);
+                    expectLayout = "noavb-rename";
                 }
                 else if (mode == "restore")
                 {
@@ -1150,9 +1335,15 @@ namespace PablAutoRelock
                 string fbBothPath = Path.Combine(outDir, "Fastboot_GPT_both4_" + mode + "_" + slotTag + ".bin");
                 File.WriteAllBytes(fbBothPath, fbBothBytes);
 
+                bool changed = !CryptoHelper.BytesEqual(outMainBytes, rawMain);
+                if (renamed.Count == 0 && changed)
+                {
+                    renamed.Add("fix-vbmeta_b-typeguid(slot_" + vm.ActiveSlot + ")");
+                }
+
                 res.Ok = true;
                 res.TargetLayout = vOutMain.Layout;
-                res.Changed = !CryptoHelper.BytesEqual(outMainBytes, rawMain);
+                res.Changed = changed;
                 res.RenamedSummary = renamed.Count > 0 ? string.Join(", ", renamed.ToArray()) : "none";
                 res.BackupPartEntryLba = outBakGpt.PartEntryLba;
                 res.BackupHeaderLba = outBakGpt.CurrentLba;
@@ -1265,10 +1456,11 @@ namespace PablAutoRelock
                 byte[] rawMain = File.ReadAllBytes(mainPath);
                 GptImage mainGpt = Parse(rawMain);
                 GptVerifyResult vm = Verify(mainGpt, "any", "any");
-                if (!vm.Ok)
+                List<string> hardMain = FilterHardInputErrors(vm);
+                if (hardMain.Count > 0)
                 {
                     res.Ok = false;
-                    res.Error = "输入的 gpt_main4 自检失败: " + string.Join("; ", vm.Errors.ToArray());
+                    res.Error = "输入的 gpt_main4 自检失败: " + string.Join("; ", hardMain.ToArray());
                     return res;
                 }
 
@@ -2134,6 +2326,498 @@ namespace PablAutoRelock
             }
         }
     }
+
+    public static class XzLzma2Decoder
+    {
+        private const int NumStates = 12;
+        private const int NumPosSlotBits = 6;
+        private const int NumLenToPosStates = 4;
+        private const int MatchMinLen = 2;
+        private const int NumAlignBits = 4;
+        private const int StartPosModelIndex = 4;
+        private const int EndPosModelIndex = 14;
+        private const int NumFullDistances = 1 << (EndPosModelIndex >> 1);
+        private const int NumPosBitsMax = 4;
+        private const int NumLowBits = 3;
+        private const int NumMidBits = 3;
+        private const int NumHighBits = 8;
+        private const int NumLowSymbols = 1 << NumLowBits;
+        private const int NumMidSymbols = 1 << NumMidBits;
+        private const int NumHighSymbols = 1 << NumHighBits;
+        private const int BitModelTotal = 1 << 11;
+        private const int NumMoveBits = 5;
+
+        private sealed class RangeDecoder
+        {
+            private byte[] _buf;
+            private int _pos;
+            private int _end;
+            public uint Range;
+            public uint Code;
+
+            public void Init(byte[] buf, int offset, int length)
+            {
+                if (length < 5) throw new InvalidDataException("LZMA range stream too short");
+                if (buf[offset] != 0) throw new InvalidDataException("Invalid LZMA range init byte");
+                _buf = buf;
+                _pos = offset + 1;
+                _end = offset + length;
+                Range = 0xFFFFFFFFu;
+                Code = 0;
+                for (int i = 0; i < 4; i++)
+                {
+                    Code = (Code << 8) | _buf[_pos++];
+                }
+            }
+
+            private void Normalize()
+            {
+                if (Range < 0x01000000u)
+                {
+                    if (_pos >= _end) throw new InvalidDataException("Unexpected EOF in LZMA range stream");
+                    Range <<= 8;
+                    Code = (Code << 8) | _buf[_pos++];
+                }
+            }
+
+            public int DecodeBit(ushort[] probs, int index)
+            {
+                uint prob = probs[index];
+                uint bound = (Range >> 11) * prob;
+                if (Code < bound)
+                {
+                    Range = bound;
+                    probs[index] = (ushort)(prob + ((BitModelTotal - prob) >> NumMoveBits));
+                    Normalize();
+                    return 0;
+                }
+                else
+                {
+                    Range -= bound;
+                    Code -= bound;
+                    probs[index] = (ushort)(prob - (prob >> NumMoveBits));
+                    Normalize();
+                    return 1;
+                }
+            }
+
+            public int DecodeDirectBits(int numBits)
+            {
+                int res = 0;
+                for (int i = numBits; i > 0; i--)
+                {
+                    Range >>= 1;
+                    uint t = (Code - Range) >> 31;
+                    Code -= Range & (t - 1u);
+                    res = (res << 1) | (int)(1u - t);
+                    Normalize();
+                }
+                return res;
+            }
+
+            public int DecodeBitTree(ushort[] probs, int numBits)
+            {
+                int m = 1;
+                for (int i = 0; i < numBits; i++)
+                {
+                    m = (m << 1) + DecodeBit(probs, m);
+                }
+                return m - (1 << numBits);
+            }
+
+            public int DecodeReverseBitTree(ushort[] probs, int offset, int numBits)
+            {
+                int m = 1;
+                int symbol = 0;
+                for (int i = 0; i < numBits; i++)
+                {
+                    int bit = DecodeBit(probs, offset + m);
+                    m = (m << 1) + bit;
+                    symbol |= (bit << i);
+                }
+                return symbol;
+            }
+        }
+
+        private sealed class LenDecoder
+        {
+            private readonly ushort[] _choice = new ushort[2];
+            private readonly ushort[][] _low = new ushort[1 << NumPosBitsMax][];
+            private readonly ushort[][] _mid = new ushort[1 << NumPosBitsMax][];
+            private readonly ushort[] _high = new ushort[NumHighSymbols];
+
+            public LenDecoder()
+            {
+                for (int i = 0; i < (1 << NumPosBitsMax); i++)
+                {
+                    _low[i] = new ushort[NumLowSymbols];
+                    _mid[i] = new ushort[NumMidSymbols];
+                }
+            }
+
+            public void Reset()
+            {
+                InitProbs(_choice);
+                for (int i = 0; i < (1 << NumPosBitsMax); i++)
+                {
+                    InitProbs(_low[i]);
+                    InitProbs(_mid[i]);
+                }
+                InitProbs(_high);
+            }
+
+            public int Decode(RangeDecoder rd, int posState)
+            {
+                if (rd.DecodeBit(_choice, 0) == 0)
+                    return rd.DecodeBitTree(_low[posState], NumLowBits);
+                if (rd.DecodeBit(_choice, 1) == 0)
+                    return NumLowSymbols + rd.DecodeBitTree(_mid[posState], NumMidBits);
+                return NumLowSymbols + NumMidSymbols + rd.DecodeBitTree(_high, NumHighBits);
+            }
+        }
+
+        private static void InitProbs(ushort[] probs)
+        {
+            for (int i = 0; i < probs.Length; i++) probs[i] = (ushort)(BitModelTotal >> 1);
+        }
+
+        private sealed class LzmaState
+        {
+            public int Lc;
+            public int Lp;
+            public int Pb;
+            public int PosMask;
+            public int LpMask;
+            public uint Rep0, Rep1, Rep2, Rep3;
+            public int State;
+            public ushort[] LitProbs;
+            public readonly ushort[] IsMatch = new ushort[NumStates << NumPosBitsMax];
+            public readonly ushort[] IsRep = new ushort[NumStates];
+            public readonly ushort[] IsRepG0 = new ushort[NumStates];
+            public readonly ushort[] IsRepG1 = new ushort[NumStates];
+            public readonly ushort[] IsRepG2 = new ushort[NumStates];
+            public readonly ushort[] IsRep0Long = new ushort[NumStates << NumPosBitsMax];
+            public readonly ushort[][] PosSlot = new ushort[NumLenToPosStates][];
+            public readonly ushort[] PosDecoders = new ushort[NumFullDistances - EndPosModelIndex + 1];
+            public readonly ushort[] Align = new ushort[1 << NumAlignBits];
+            public readonly LenDecoder MatchLen = new LenDecoder();
+            public readonly LenDecoder RepLen = new LenDecoder();
+            public bool HasProps;
+
+            public LzmaState()
+            {
+                for (int i = 0; i < NumLenToPosStates; i++)
+                    PosSlot[i] = new ushort[1 << NumPosSlotBits];
+            }
+
+            public void SetProps(byte propByte)
+            {
+                int d = propByte;
+                if (d >= 9 * 5 * 5) throw new InvalidDataException("Invalid LZMA properties byte: " + d);
+                Lc = d % 9;
+                d /= 9;
+                Lp = d % 5;
+                Pb = d / 5;
+                if (Lc + Lp > 4) throw new InvalidDataException("LZMA2 lc+lp > 4");
+                PosMask = (1 << Pb) - 1;
+                LpMask = (1 << Lp) - 1;
+                LitProbs = new ushort[0x300 << (Lc + Lp)];
+                HasProps = true;
+            }
+
+            public void ResetState()
+            {
+                Rep0 = 0; Rep1 = 0; Rep2 = 0; Rep3 = 0;
+                State = 0;
+                if (LitProbs != null) InitProbs(LitProbs);
+                InitProbs(IsMatch);
+                InitProbs(IsRep);
+                InitProbs(IsRepG0);
+                InitProbs(IsRepG1);
+                InitProbs(IsRepG2);
+                InitProbs(IsRep0Long);
+                for (int i = 0; i < NumLenToPosStates; i++) InitProbs(PosSlot[i]);
+                InitProbs(PosDecoders);
+                InitProbs(Align);
+                MatchLen.Reset();
+                RepLen.Reset();
+            }
+
+            public void DecodeChunk(RangeDecoder rd, MemoryStream outStream, byte[] dict, ref int dictPos, ref long totalOut, int dictSize, int unpackedSize)
+            {
+                int produced = 0;
+                while (produced < unpackedSize)
+                {
+                    int posState = (int)(totalOut & PosMask);
+                    if (rd.DecodeBit(IsMatch, (State << NumPosBitsMax) + posState) == 0)
+                    {
+                        byte prevByte = (totalOut == 0) ? (byte)0 : dict[(dictPos == 0 ? dictSize : dictPos) - 1];
+                        int litIdx = ((((int)(totalOut & LpMask)) << Lc) + (prevByte >> (8 - Lc))) * 0x300;
+                        int sym = 1;
+                        if (State >= 7)
+                        {
+                            int matchOff = dictPos - (int)Rep0 - 1;
+                            if (matchOff < 0) matchOff += dictSize;
+                            int matchByte = dict[matchOff];
+                            do
+                            {
+                                int matchBit = (matchByte >> 7) & 1;
+                                matchByte <<= 1;
+                                int bit = rd.DecodeBit(LitProbs, litIdx + ((1 + matchBit) << 8) + sym);
+                                sym = (sym << 1) | bit;
+                                if (matchBit != bit) break;
+                            } while (sym < 0x100);
+                        }
+                        while (sym < 0x100)
+                        {
+                            sym = (sym << 1) | rd.DecodeBit(LitProbs, litIdx + sym);
+                        }
+                        byte b = (byte)sym;
+                        dict[dictPos++] = b;
+                        if (dictPos == dictSize) dictPos = 0;
+                        outStream.WriteByte(b);
+                        totalOut++;
+                        produced++;
+                        State = (State < 4) ? 0 : ((State < 10) ? State - 3 : State - 6);
+                    }
+                    else
+                    {
+                        int len;
+                        if (rd.DecodeBit(IsRep, State) == 1)
+                        {
+                            len = 0;
+                            if (rd.DecodeBit(IsRepG0, State) == 0)
+                            {
+                                if (rd.DecodeBit(IsRep0Long, (State << NumPosBitsMax) + posState) == 0)
+                                {
+                                    State = (State < 7) ? 9 : 11;
+                                    len = 1;
+                                }
+                            }
+                            else
+                            {
+                                uint dist;
+                                if (rd.DecodeBit(IsRepG1, State) == 0)
+                                {
+                                    dist = Rep1;
+                                }
+                                else
+                                {
+                                    if (rd.DecodeBit(IsRepG2, State) == 0)
+                                    {
+                                        dist = Rep2;
+                                    }
+                                    else
+                                    {
+                                        dist = Rep3;
+                                        Rep3 = Rep2;
+                                    }
+                                    Rep2 = Rep1;
+                                }
+                                Rep1 = Rep0;
+                                Rep0 = dist;
+                            }
+                            if (len == 0)
+                            {
+                                len = MatchMinLen + RepLen.Decode(rd, posState);
+                                State = (State < 7) ? 8 : 11;
+                            }
+                        }
+                        else
+                        {
+                            Rep3 = Rep2;
+                            Rep2 = Rep1;
+                            Rep1 = Rep0;
+                            len = MatchMinLen + MatchLen.Decode(rd, posState);
+                            State = (State < 7) ? 7 : 10;
+                            int posSlotState = (len - MatchMinLen < NumLenToPosStates) ? (len - MatchMinLen) : (NumLenToPosStates - 1);
+                            int posSlot = rd.DecodeBitTree(PosSlot[posSlotState], NumPosSlotBits);
+                            if (posSlot >= StartPosModelIndex)
+                            {
+                                int numDirectBits = (posSlot >> 1) - 1;
+                                Rep0 = (uint)((2 | (posSlot & 1)) << numDirectBits);
+                                if (posSlot < EndPosModelIndex)
+                                {
+                                    Rep0 += (uint)rd.DecodeReverseBitTree(PosDecoders, (int)Rep0 - posSlot, numDirectBits);
+                                }
+                                else
+                                {
+                                    Rep0 += (uint)(rd.DecodeDirectBits(numDirectBits - NumAlignBits) << NumAlignBits);
+                                    Rep0 += (uint)rd.DecodeReverseBitTree(Align, 0, NumAlignBits);
+                                }
+                            }
+                            else
+                            {
+                                Rep0 = (uint)posSlot;
+                            }
+                        }
+
+                        if (Rep0 >= (uint)dictSize || Rep0 >= (ulong)totalOut)
+                            throw new InvalidDataException("LZMA back-reference out of range: rep0=" + Rep0);
+
+                        for (int i = 0; i < len; i++)
+                        {
+                            int src = dictPos - (int)Rep0 - 1;
+                            if (src < 0) src += dictSize;
+                            byte b = dict[src];
+                            dict[dictPos++] = b;
+                            if (dictPos == dictSize) dictPos = 0;
+                            outStream.WriteByte(b);
+                            totalOut++;
+                            produced++;
+                        }
+                    }
+                }
+                if (produced != unpackedSize)
+                    throw new InvalidDataException("LZMA2 chunk overran unpacked size");
+            }
+        }
+
+        private static ulong ReadVli(byte[] data, ref int pos)
+        {
+            ulong val = 0;
+            int shift = 0;
+            for (int i = 0; i < 9; i++)
+            {
+                if (pos >= data.Length) throw new InvalidDataException("Truncated XZ VLI");
+                byte b = data[pos++];
+                val |= ((ulong)(b & 0x7F)) << shift;
+                if ((b & 0x80) == 0) return val;
+                shift += 7;
+            }
+            throw new InvalidDataException("Invalid XZ VLI");
+        }
+
+        private static int DecodeLzma2DictSize(byte prop)
+        {
+            if (prop > 40) throw new InvalidDataException("Invalid LZMA2 dict prop: " + prop);
+            if (prop == 40) return 0x40000000;
+            int b = 2 | (prop & 1);
+            return b << ((prop >> 1) + 11);
+        }
+
+        public static byte[] DecompressXzBytes(byte[] xz)
+        {
+            if (xz == null || xz.Length < 32)
+                throw new InvalidDataException("XZ stream too short");
+            if (xz[0] != 0xFD || xz[1] != 0x37 || xz[2] != 0x7A || xz[3] != 0x58 || xz[4] != 0x5A || xz[5] != 0x00)
+                throw new InvalidDataException("Invalid XZ stream magic");
+
+            int checkType = xz[7] & 0x0F;
+            int checkSize = 0;
+            if (checkType == 0) checkSize = 0;
+            else if (checkType == 1) checkSize = 4;
+            else if (checkType == 4) checkSize = 8;
+            else if (checkType == 10) checkSize = 32;
+            else throw new InvalidDataException("Unsupported XZ check type: " + checkType);
+
+            MemoryStream outStream = new MemoryStream();
+            int pos = 12;
+
+            while (pos < xz.Length)
+            {
+                byte bhSizeEnc = xz[pos];
+                if (bhSizeEnc == 0) break;
+                int bhSize = (bhSizeEnc + 1) * 4;
+                if (pos + bhSize > xz.Length)
+                    throw new InvalidDataException("Truncated XZ block header");
+
+                int hpos = pos + 1;
+                byte flags = xz[hpos++];
+                int numFilters = (flags & 0x03) + 1;
+                if (numFilters != 1)
+                    throw new InvalidDataException("Unsupported XZ multi-filter block");
+                if ((flags & 0x40) != 0) ReadVli(xz, ref hpos);
+                if ((flags & 0x80) != 0) ReadVli(xz, ref hpos);
+
+                ulong filterId = ReadVli(xz, ref hpos);
+                ulong propLen = ReadVli(xz, ref hpos);
+                if (filterId != 0x21 || propLen != 1)
+                    throw new InvalidDataException("Unsupported XZ filter id=0x" + filterId.ToString("x"));
+                byte dictProp = xz[hpos++];
+                int dictSize = DecodeLzma2DictSize(dictProp);
+
+                pos += bhSize;
+                int dataStart = pos;
+
+                byte[] dict = new byte[dictSize];
+                int dictPos = 0;
+                long totalOut = 0;
+                LzmaState lzma = new LzmaState();
+                RangeDecoder rd = new RangeDecoder();
+
+                while (true)
+                {
+                    if (pos >= xz.Length) throw new InvalidDataException("Truncated LZMA2 stream");
+                    byte ctrl = xz[pos++];
+                    if (ctrl == 0x00) break;
+                    if (ctrl == 0x01 || ctrl == 0x02)
+                    {
+                        if (ctrl == 0x01) { dictPos = 0; totalOut = 0; }
+                        if (pos + 2 > xz.Length) throw new InvalidDataException("Truncated LZMA2 uncompressed header");
+                        int uncompLen = ((xz[pos] << 8) | xz[pos + 1]) + 1;
+                        pos += 2;
+                        if (pos + uncompLen > xz.Length) throw new InvalidDataException("Truncated LZMA2 uncompressed data");
+                        for (int i = 0; i < uncompLen; i++)
+                        {
+                            byte b = xz[pos++];
+                            dict[dictPos++] = b;
+                            if (dictPos == dictSize) dictPos = 0;
+                            outStream.WriteByte(b);
+                            totalOut++;
+                        }
+                    }
+                    else if ((ctrl & 0x80) != 0)
+                    {
+                        int resetMode = (ctrl >> 5) & 0x03;
+                        if (pos + 4 > xz.Length) throw new InvalidDataException("Truncated LZMA2 compressed header");
+                        int uncompLen = (((ctrl & 0x1F) << 16) | (xz[pos] << 8) | xz[pos + 1]) + 1;
+                        int compLen = ((xz[pos + 2] << 8) | xz[pos + 3]) + 1;
+                        pos += 4;
+                        if (resetMode >= 2)
+                        {
+                            if (pos >= xz.Length) throw new InvalidDataException("Missing LZMA2 props byte");
+                            lzma.SetProps(xz[pos++]);
+                        }
+                        if (!lzma.HasProps) throw new InvalidDataException("LZMA2 chunk without properties");
+                        if (resetMode == 3) { dictPos = 0; totalOut = 0; }
+                        if (resetMode >= 1) lzma.ResetState();
+                        if (pos + compLen > xz.Length) throw new InvalidDataException("Truncated LZMA2 compressed data");
+                        rd.Init(xz, pos, compLen);
+                        lzma.DecodeChunk(rd, outStream, dict, ref dictPos, ref totalOut, dictSize, uncompLen);
+                        pos += compLen;
+                    }
+                    else
+                    {
+                        throw new InvalidDataException("Invalid LZMA2 control byte: 0x" + ctrl.ToString("x2"));
+                    }
+                }
+
+                int payloadBytes = pos - dataStart;
+                int pad = (4 - (payloadBytes & 3)) & 3;
+                pos += pad + checkSize;
+            }
+
+            return outStream.ToArray();
+        }
+
+        public static bool DecompressXzFileToFile(string srcPath, string dstPath, out string err)
+        {
+            err = "";
+            try
+            {
+                byte[] xz = File.ReadAllBytes(srcPath);
+                byte[] raw = DecompressXzBytes(xz);
+                File.WriteAllBytes(dstPath, raw);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message;
+                return false;
+            }
+        }
+    }
 }
 '@
 
@@ -2201,15 +2885,179 @@ $DeviceDisplayNames = @{
     "sm8750/xiaomi-haotian"  = "Xiaomi 15 Pro (haotian / O2)"
     "sm8750/xiaomi-dada"     = "Xiaomi 15 (dada / O3)"
     "sm8750/xiaomi-warsaw"   = "Redmi K90 Ultra (warsaw / M332BF) [非K100! 须3.0.302.0 ABL/XBL]"
+    "sm8750/xiaomi-xuanyuan" = "Xiaomi 15 Ultra (xuanyuan / O1)"
+    "sm8750/xiaomi-piano"    = "Xiaomi Pad 8 Pro (piano / P81)"
     "sm8750/xiaomi-annibale" = "Redmi K90 / POCO F8 Pro (annibale / P11)"
+    "sm8750/xiaomi-bixi"     = "Xiaomi MIX Flip 2 (bixi / O8) [折叠屏须展开内屏, 须OS3.0.6.0 ABL]"
+    "sm8735/xiaomi-onyx"     = "Redmi Turbo 4 Pro (onyx / 25053RT47C) [SM8735, 须OS3.0.11.0 ABL]"
+    "sm8750/xiaomi-miro"     = "Redmi K80 Pro / POCO F7 Ultra (miro / 24122RKC7C) 收编自coolapk@陈情安"
     "sm8475/xiaomi-mayfly"   = "Xiaomi 12S (mayfly / L3S) [不支持NO_AVB伪回锁]"
 }
 
+# 内置上游 Nightly (20261231) 离线兜底校验清单（在线启动时总是优先拉取最新 nightly/SHA256SUMS.txt 动态同步日期与哈希）
+$FallbackNightlySumsText = @'
+b06e2e7408a2633c16734ac2ac77df3ed998c3b8997179c0d3220ba99fcc797d  PABL-FB_ANNIBALE_20261231.img
+62949d9a5f5b8f6d7145716cc617a56d828a3d1bc32c7dce0bb427060013f3dc  PABL-FB_BIXI_20261231.img
+2272240483a2f8497c63e5f47882d990befa43cfaccd42af776e647fbb7362bb  PABL-FB_DADA_20261231.img
+25ece166a496db336023fd56623e9a7f3a4c81a666fdf63c14f3a0b84ed4ece4  PABL-FB_HAOTIAN_20261231.img
+78085473373e6b34c9abb235052b5da226a8e3ee2c4a998a3df47d26dca4f0ba  PABL-FB_ONYX_20261231.img
+541f2ca3eb8e208845a26657872a1ea3d4fd6b1dbaee8e12efa7da6e20e9e9d8  PABL-FB_PIANO_20261231.img
+8e95bef87902f8de38cb6efc6678abc73e1537b84c73980a1e4866148cee45c1  PABL-FB_TB522_20261231.img
+5b08538bc9a2c1d75f915524e91812db63aeda5fc0611094c836f8474d1f1c0c  PABL-FB_WARSAW_20261231.img
+fffb2ae66f987f22ef2d2e590ef3109991ed2b32e05385b3f3b7830132fb944c  PABL-FB_XUANYUAN_20261231.img
+2898d3ff13da9a6dbfb5d82969daa39221d21deff93eff6ad3cb1758daafcd6b  pabl_ota_bridge.zip
+'@
+
+# 上游主干已合入且尚未收录进正式 update.json 的机型定义（本脚本默认全部上游机型优先拉取 Nightly，下载异常时自动回退正式版）
+$NightlyDeviceDefs = @(
+    [PSCustomObject]@{
+        Spec       = "sm8750/xiaomi-xuanyuan"
+        ProductTag = "XUANYUAN"
+        Aliases    = @("xuanyuan", "25010PN30C", "25010PN30G", "25019PNF3C", "Xiaomi 15 Ultra", "xiaomi-xuanyuan")
+        Note       = "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #10)"
+    },
+    [PSCustomObject]@{
+        Spec       = "sm8750/xiaomi-piano"
+        ProductTag = "PIANO"
+        Aliases    = @("piano", "25091RP04C", "25091RP04G", "Xiaomi Pad 8 Pro", "xiaomi-piano")
+        Note       = "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #11)"
+    },
+    [PSCustomObject]@{
+        Spec       = "sm8750/xiaomi-annibale"
+        ProductTag = "ANNIBALE"
+        Aliases    = @("annibale", "2510DRK44C", "2510DPC44G", "Redmi K90", "POCO F8 Pro", "xiaomi-annibale")
+        Note       = "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #7)"
+    },
+    [PSCustomObject]@{
+        Spec       = "sm8750/xiaomi-bixi"
+        ProductTag = "BIXI"
+        Aliases    = @("bixi", "2505APX7BC", "2505APX7BG", "Xiaomi MIX Flip 2", "MIX Flip 2", "xiaomi-bixi")
+        Note       = "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #15)"
+    },
+    [PSCustomObject]@{
+        Spec       = "sm8735/xiaomi-onyx"
+        ProductTag = "ONYX"
+        Aliases    = @("onyx", "25053RT47C", "Redmi Turbo 4 Pro", "xiaomi-onyx")
+        Note       = "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #9)"
+    }
+)
+
+# 社区已完成真机反馈并发布公开 GitHub Release 的扩展支持机型（若上游官方 update.json 后续收录同机型则自动优先上游）
+$CommunitySupportedDevices = @(
+    [PSCustomObject]@{
+        Spec            = "sm8750/xiaomi-miro"
+        Version         = "k80pro-finished-packages"
+        ImgUrl          = "https://github.com/zhangtielei1-alt/redmi-k80-pro-pabl-fb/releases/download/k80pro-finished-packages/K80Pro-PABL-FB-complete.zip"
+        ImgFileName     = "uefi_miro_nosb_v4.img"
+        ExtractZipEntry = "uefi_miro_nosb_v4.img"
+        RangeStart      = [long]19453369
+        RangeEnd        = [long]22154618
+        Sha256          = "9569033598f1119514e83ee75a0efd20b1ea11bfa434e56aaa2f2d6f0b4243e7"
+        Aliases         = @("miro", "24122RKC7C", "24122RKC7G", "Redmi K80 Pro", "POCO F7 Ultra", "xiaomi-miro")
+        Note            = "收编自coolapk@陈情安 (参考仓库: https://github.com/zhangtielei1-alt/redmi-k80-pro-pabl-fb)"
+    }
+)
+
+# 其余尚未在正式版或 Nightly 发布的预留机型（目前均已进入 Nightly 或正式版）
+$PendingDeviceDefs = @()
+
 $DeviceSpecialNotes = @{
+    "sm8750/xiaomi-haotian" = @(
+        "1. 澎湃 4 / 2026 年 2 月及之后版本原厂 abl 默认收紧 AVB2 校验，可能导致 NO_AVB 反复重启。",
+        "2. 如重启遇到黄色报错或反复重启，请先核对防回滚 (ARB=0) 后配用 2026 年 1 月官方签名旧版 abl（可运行 一键伪回锁.bat -FlashAblXbl 安全刷入）。"
+    )
+    "sm8750/xiaomi-dada" = @(
+        "1. OS4.0.5.0 等新版原厂 abl (2026-11-01) 默认拦截 NO_AVB 引导。",
+        "2. 请先核对防回滚 (ARB=0)，再配用 2026-01-30 官方签名旧版 abl（无需更换 xbl，可用 一键伪回锁.bat -FlashAblXbl 安全刷入）。"
+    )
+    "sm8750/xiaomi-xuanyuan" = @(
+        "1. OS4.0.5.0 及之后版本原厂 abl 默认拦截 NO_AVB，须先核对防回滚 (ARB) 后配用 OS4.0.4.0 官方签名 abl（保留原版 xbl，可用 一键伪回锁.bat -FlashAblXbl 安全刷入）。"
+    )
     "sm8750/xiaomi-warsaw" = @(
         "1. 严正确认：本机型仅支持 REDMI K90 Ultra (warsaw / M332BF)，绝不是同样代号为 warsaw 的 REDMI K100！",
         "2. 运行环境硬要求：必须使用 3.0.302.0 版本的 ABL 和 XBL，否则重启进入 NO_AVB 会失败/反复重启。"
     )
+    "sm8750/xiaomi-annibale" = @(
+        "1. 2026 年 2 月及之后安全补丁版本原厂 abl/xbl 可能拦截 NO_AVB 引导。",
+        "2. 本脚本支持从小米官方 CDN 流式按需提取 OS3.0.24.0.WPKCNXM 旧版 abl/xbl（仅约 708 KiB，不搬运任何 OEM 二进制），下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入（操作前请核对防回滚 ARB）。"
+    )
+    "sm8750/xiaomi-bixi" = @(
+        "1. OS4.0.4.0.XOHCNXM 原厂 abl 已移除 LoadImageNoAuth 路径，须配用 OS3.0.6.0.WOHCNXM 官方签名旧版 abl（本脚本支持从小米官方 CDN 流式按需提取对应旧版 abl/xbl，仅约 708 KiB，下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入；操作前请核对 ARB）。",
+        "2. 折叠屏进入 PABL-FB 菜单时必须展开内屏 (1224x2912)；国行机锁态冷启会触发约 1 秒 CheckSwRom 双跳（PABL-FB 自动清理），按 Vol Up + Vol Down 进菜单须持续按住跨过首次重跳，锁态须保持原厂 Recovery。"
+    )
+    "sm8735/xiaomi-onyx" = @(
+        "1. NO_AVB 伪回锁运行环境须使用兼容旧版官方签名 abl（如 OS3.0.11.0.WOLCNXM / 3.0.306.0），本脚本支持从小米官方 CDN 流式按需提取对应旧版 abl/xbl（仅约 704 KiB），下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入（请先核对 ARB）。",
+        "2. 请务必确认当前活动槽位为 _a；切勿在小米机型原厂 Fastboot 下盲目执行 fastboot --set-active=a！"
+    )
+    "sm8750/xiaomi-miro" = @(
+        "1. 本机型适配收编自 coolapk@陈情安（仓库 https://github.com/zhangtielei1-alt/redmi-k80-pro-pabl-fb），2026-12-30 已有社区真机实测成功反馈（样本有限，首次使用仍建议先备份并优先尝试 fastboot boot）。",
+        "2. OS4.0.4.0.XOMCNXM 原厂 abl (2026-11-01) 已关闭 NO_AVB 支持，须先核对 ARB 后配用 OS3.0.5.0.WOMCNXM 官方签名 abl（本脚本支持从小米官方 CDN 流式按需提取对应旧版 abl/xbl，仅约 672 KiB，下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入）。",
+        "3. 固件镜像在运行时直接从作者 GitHub Release 自动下载、提取 uefi_miro_nosb_v4.img 并执行 SHA-256 + ARMd/_FVH + pabl_fb.device=sm8750/xiaomi-miro 三重校验（也可通过 -LocalPablImg 指定自建镜像）。"
+    )
+}
+
+# 小米官方全量卡刷包 CDN 多线节点（全部支持 HTTP 206 Range，运行时仅按需流式拉取约 700 KiB 提取旧 abl/xbl，仓库零 OEM 二进制）
+$XiaomiCdnHosts = @(
+    "https://cdnorg.d.miui.com",
+    "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com",
+    "https://bn.d.miui.com"
+)
+
+$XiaomiOldAblXblCatalog = @{
+    "annibale" = [PSCustomObject]@{
+        Version = "OS3.0.24.0.WPKCNXM"
+        RelPath = "OS3.0.24.0.WPKCNXM/annibale-ota_full-OS3.0.24.0.WPKCNXM-user-16.0-f967acd36f.zip"
+        Abl     = [PSCustomObject]@{ Offset = [long]330142;     Length = [long]317536; Size = [long]335872;  Sha256 = "3f5e7feeebc0350ee811483823f54c3281c8825f8de111396e39e1b84c5d64cd" }
+        Xbl     = [PSCustomObject]@{ Offset = [long]8954083052; Length = [long]407404; Size = [long]1191936; Sha256 = "1991f16baf3360d76cb8d1ff9d8877c63a4ec71bd222c7262ec1fcc307793890" }
+    }
+    "bixi" = [PSCustomObject]@{
+        Version = "OS3.0.6.0.WOHCNXM"
+        RelPath = "OS3.0.6.0.WOHCNXM/bixi-ota_full-OS3.0.6.0.WOHCNXM-user-16.0-cc0a2a5040.zip"
+        Abl     = [PSCustomObject]@{ Offset = [long]339289;     Length = [long]317516; Size = [long]335872;  Sha256 = "711de955b0444b5a8d4b220f0eb1b4b25712f4c9ea81f39a66949d0ee91e99ec" }
+        Xbl     = [PSCustomObject]@{ Offset = [long]9376373747; Length = [long]407416; Size = [long]1191936; Sha256 = "955f262a5bb9a3d310c58fa07886a232a1f96ba7eaf8c8f3cb9939b4690bf303" }
+    }
+    "dada" = [PSCustomObject]@{
+        Version = "OS3.0.7.0.WOCCNXM"
+        RelPath = "OS3.0.7.0.WOCCNXM/dada-ota_full-OS3.0.7.0.WOCCNXM-user-16.0-232acd7942.zip"
+        Abl     = [PSCustomObject]@{ Offset = [long]307730;     Length = [long]280392; Size = [long]335872;  Sha256 = "c010f4371566ff0e38dd947f088765aec9cdef59c4631c31aa0a191fbc0f1e0c" }
+        Xbl     = [PSCustomObject]@{ Offset = [long]8266933234; Length = [long]407424; Size = [long]1191936; Sha256 = "acf1942c424021471dae6183ba2b1f2391591e9d3dffe52d9effe09c4b22fcec" }
+    }
+    "haotian" = [PSCustomObject]@{
+        Version = "OS3.0.7.0.WOBCNXM"
+        RelPath = "OS3.0.7.0.WOBCNXM/haotian-ota_full-OS3.0.7.0.WOBCNXM-user-16.0-c2c3a12a50.zip"
+        Abl     = [PSCustomObject]@{ Offset = [long]313932;     Length = [long]279900; Size = [long]335872;  Sha256 = "edefaa5c739a0e6d726deb2891a4135fdcefa16ef937a3afd76bb2a48f11c659" }
+        Xbl     = [PSCustomObject]@{ Offset = [long]8437560212; Length = [long]407276; Size = [long]1191936; Sha256 = "2816b1210f1a700c0370ca40a076a226438dde144695140a0182bc4fe807e26a" }
+    }
+    "miro" = [PSCustomObject]@{
+        Version = "OS3.0.5.0.WOMCNXM"
+        RelPath = "OS3.0.5.0.WOMCNXM/miro-ota_full-OS3.0.5.0.WOMCNXM-user-16.0-b312829048.zip"
+        Abl     = [PSCustomObject]@{ Offset = [long]319733;     Length = [long]280484; Size = [long]335872;  Sha256 = "b7faa6690ff7aa91ba6571dd7dbaac05ec3ecb9af2de2c1fc70b5a5249891ecf" }
+        Xbl     = [PSCustomObject]@{ Offset = [long]8766857365; Length = [long]407356; Size = [long]1191936; Sha256 = "b468edada6dec356c655f3f07a2e382a6c13f173522e045235a63efd98a65a76" }
+    }
+    "onyx" = [PSCustomObject]@{
+        Version = "OS3.0.11.0.WOLCNXM"
+        RelPath = "OS3.0.11.0.WOLCNXM/onyx-ota_full-OS3.0.11.0.WOLCNXM-user-16.0-2ceab380eb.zip"
+        Abl     = [PSCustomObject]@{ Offset = [long]303250;     Length = [long]317320; Size = [long]335872;  Sha256 = "1cbacc5d6cbc22e55d6ec5201e5ac96d18e6cbb93348bb2ff3ff7b656703ac71" }
+        Xbl     = [PSCustomObject]@{ Offset = [long]8259333801; Length = [long]403456; Size = [long]1171456; Sha256 = "e4e43370372e1f27e006bdbb07950bbe5be3f633fe0758f96ac922b4f1fa57f9" }
+    }
+    "piano" = [PSCustomObject]@{
+        Version = "OS3.0.11.0.WPYCNXM"
+        RelPath = "OS3.0.11.0.WPYCNXM/piano-ota_full-OS3.0.11.0.WPYCNXM-user-16.0-1491cbf14d.zip"
+        Abl     = [PSCustomObject]@{ Offset = [long]344028;     Length = [long]317388; Size = [long]335872;  Sha256 = "01b973c13113b678bc04fb1c122e742fbfc41ba94939bb3bda248d661e4538cb" }
+        Xbl     = [PSCustomObject]@{ Offset = [long]9713482161; Length = [long]407388; Size = [long]1191936; Sha256 = "886be892e0b91c35ea237a32530582a9b6025645dd8333b18bab3ca35c56fb92" }
+    }
+    "warsaw" = [PSCustomObject]@{
+        Version = "OS3.0.302.0.WHPCNXM"
+        RelPath = "OS3.0.302.0.WHPCNXM/warsaw-ota_full-OS3.0.302.0.WHPCNXM-user-16.0-26c32b87c7.zip"
+        Abl     = [PSCustomObject]@{ Offset = [long]320276;     Length = [long]317224; Size = [long]335872;  Sha256 = "09a8f5a100d7bd678f0802f0df4b01e2e72c91460f9d6074ce89b951bddb8603" }
+        Xbl     = [PSCustomObject]@{ Offset = [long]8573467690; Length = [long]407364; Size = [long]1191936; Sha256 = "75274584660908c5fa7a24ff49736b01f30e70c5c238a25e5c2f0303acbc8b2d" }
+    }
+    "xuanyuan" = [PSCustomObject]@{
+        Version = "OS3.0.8.0.WOACNXM"
+        RelPath = "OS3.0.8.0.WOACNXM/xuanyuan-ota_full-OS3.0.8.0.WOACNXM-user-16.0-b4da4f88c6.zip"
+        Abl     = [PSCustomObject]@{ Offset = [long]353949;     Length = [long]317148; Size = [long]335872;  Sha256 = "0db309b97372249211a657749395f0b4eac9103a76d978bf508dcc2a05eaf092" }
+        Xbl     = [PSCustomObject]@{ Offset = [long]9793383769; Length = [long]407340; Size = [long]1191936; Sha256 = "3d83a9fd6425ed0d495ce6c542b60ea87a5808cf9528250bcac1a578f082b416" }
+    }
 }
 
 function Get-MirrorCandidates {
@@ -2221,9 +3069,9 @@ function Get-MirrorCandidates {
     }
     $list.Add($Url)
     if ($Url -match "^https://(github\.com|raw\.githubusercontent\.com)/") {
+        $list.Add("https://cdn.gh-proxy.com/" + $Url)
         $list.Add("https://gh-proxy.com/" + $Url)
-        $list.Add("https://ghfast.top/" + $Url)
-        $list.Add("https://mirror.ghproxy.com/" + $Url)
+        $list.Add("https://hk.gh-proxy.com/" + $Url)
     }
     return $list.ToArray()
 }
@@ -2233,7 +3081,7 @@ function Download-WithFallback {
         [string]$Url,
         [string]$OutFile,
         [string]$ExpectedSha256 = "",
-        [int]$TimeoutSec = 45
+        [int]$TimeoutSec = 12
     )
 
     if ((Test-Path -LiteralPath $OutFile) -and (-not [string]::IsNullOrWhiteSpace($ExpectedSha256))) {
@@ -2247,35 +3095,166 @@ function Download-WithFallback {
 
     $tmpFile = "$OutFile.downloading"
     $candidates = Get-MirrorCandidates -Url $Url
-    $prevProgress = $ProgressPreference
-    $ProgressPreference = "SilentlyContinue"
+    $connectMs = [Math]::Max(8000, [Math]::Min(15000, $TimeoutSec * 1000))
+    $stallMs   = 20000
+    for ($ci = 0; $ci -lt $candidates.Length; $ci++) {
+        $cand = $candidates[$ci]
+        $minKbps = if ($ci -lt ($candidates.Length - 1)) { 16 } else { 0 }
+        try {
+            Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+            Write-Info "尝试下载: $cand"
+            $dlErr = ""
+            $code = [PablAutoRelock.CryptoHelper]::DownloadFileWithProgress($cand, $tmpFile, $connectMs, $stallMs, -1L, -1L, $minKbps, [ref]$dlErr)
+            if ($code -ne 200 -and $code -ne 206) {
+                throw "下载失败 ($dlErr)"
+            }
+            if (-not (Test-Path -LiteralPath $tmpFile) -or (Get-Item -LiteralPath $tmpFile).Length -lt 64) {
+                throw "下载文件为空或过小"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+                $got = [PablAutoRelock.CryptoHelper]::Sha256File($tmpFile)
+                if (-not $got.Equals($ExpectedSha256, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "SHA-256 不匹配 (got=$($got.Substring(0,16))..., exp=$($ExpectedSha256.Substring(0,16))...)"
+                }
+            }
+            Move-Item -LiteralPath $tmpFile -Destination $OutFile -Force
+            Write-Ok "下载并校验完成: $(Split-Path -Leaf $OutFile)"
+            return $true
+        } catch {
+            Write-Warn "节点失败，切换下一节点: $($_.Exception.Message)"
+            Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+    return $false
+}
+
+function Extract-EntryFromNestedZip {
+    param(
+        [string]$ZipPath,
+        [string]$EntryFileName,
+        [string]$OutFile,
+        [string]$ExpectedSha256 = ""
+    )
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $tmpOut = "$OutFile.extracting"
+    $tmpInner = "$OutFile.inner.zip"
+    Remove-Item -LiteralPath $tmpOut, $tmpInner -Force -ErrorAction SilentlyContinue
+    $outerZip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    $found = $false
     try {
-        foreach ($cand in $candidates) {
-            try {
-                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
-                Write-Info "尝试下载: $cand"
-                Invoke-WebRequest -Uri $cand -OutFile $tmpFile -UseBasicParsing -TimeoutSec $TimeoutSec -Headers @{ "User-Agent" = "pabl-fb-auto-relock/1.0" }
-                if (-not (Test-Path -LiteralPath $tmpFile) -or (Get-Item -LiteralPath $tmpFile).Length -lt 64) {
-                    throw "下载文件为空或过小"
-                }
-                if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
-                    $got = [PablAutoRelock.CryptoHelper]::Sha256File($tmpFile)
-                    if (-not $got.Equals($ExpectedSha256, [StringComparison]::OrdinalIgnoreCase)) {
-                        throw "SHA-256 不匹配 (got=$($got.Substring(0,16))..., exp=$($ExpectedSha256.Substring(0,16))...)"
+        foreach ($entry in $outerZip.Entries) {
+            if ($entry.Name.Equals($EntryFileName, [StringComparison]::OrdinalIgnoreCase) -or $entry.FullName.EndsWith("/$EntryFileName", [StringComparison]::OrdinalIgnoreCase) -or $entry.FullName.EndsWith("\$EntryFileName", [StringComparison]::OrdinalIgnoreCase)) {
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmpOut, $true)
+                $found = $true
+                break
+            }
+        }
+        if (-not $found) {
+            foreach ($entry in $outerZip.Entries) {
+                if (-not $entry.FullName.EndsWith(".zip", [StringComparison]::OrdinalIgnoreCase)) { continue }
+                Remove-Item -LiteralPath $tmpInner -Force -ErrorAction SilentlyContinue
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmpInner, $true)
+                $innerZip = [System.IO.Compression.ZipFile]::OpenRead($tmpInner)
+                try {
+                    foreach ($ie in $innerZip.Entries) {
+                        if ($ie.Name.Equals($EntryFileName, [StringComparison]::OrdinalIgnoreCase) -or $ie.FullName.EndsWith("/$EntryFileName", [StringComparison]::OrdinalIgnoreCase) -or $ie.FullName.EndsWith("\$EntryFileName", [StringComparison]::OrdinalIgnoreCase)) {
+                            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($ie, $tmpOut, $true)
+                            $found = $true
+                            break
+                        }
                     }
+                } finally {
+                    $innerZip.Dispose()
                 }
-                Move-Item -LiteralPath $tmpFile -Destination $OutFile -Force
-                Write-Ok "下载并校验完成: $(Split-Path -Leaf $OutFile)"
-                return $true
-            } catch {
-                Write-Warn "节点失败，切换下一节点: $($_.Exception.Message)"
-                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $tmpInner -Force -ErrorAction SilentlyContinue
+                if ($found) { break }
             }
         }
     } finally {
-        $ProgressPreference = $prevProgress
+        $outerZip.Dispose()
+        Remove-Item -LiteralPath $tmpInner -Force -ErrorAction SilentlyContinue
     }
-    return $false
+    if (-not $found -or -not (Test-Path -LiteralPath $tmpOut)) {
+        Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+        throw "压缩包中未找到目标固件 $EntryFileName"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        $got = [PablAutoRelock.CryptoHelper]::Sha256File($tmpOut)
+        if (-not $got.Equals($ExpectedSha256, [StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+            throw "提取出的 $EntryFileName SHA-256 不匹配 (got=$($got.Substring(0,16))..., exp=$($ExpectedSha256.Substring(0,16))...)"
+        }
+    }
+    Move-Item -LiteralPath $tmpOut -Destination $OutFile -Force
+    Write-Ok "已从压缩包自动提取并校验完成: $(Split-Path -Leaf $OutFile)"
+}
+
+function Download-TargetPablImage {
+    param(
+        $TargetDevice,
+        [string]$OutFile
+    )
+    if ((Test-Path -LiteralPath $OutFile) -and (-not [string]::IsNullOrWhiteSpace($TargetDevice.Sha256))) {
+        $existHash = [PablAutoRelock.CryptoHelper]::Sha256File($OutFile)
+        if ($existHash.Equals($TargetDevice.Sha256, [StringComparison]::OrdinalIgnoreCase)) {
+            Write-Ok "本地缓存镜像 SHA-256 校验通过，直接复用: $(Split-Path -Leaf $OutFile)"
+            return $true
+        }
+        Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+    }
+
+    # 极速 HTTP Range 分片直拉（例如 K80 Pro 仅需下载 2.58 MiB 而非整包 55 MiB）
+    if ($null -ne $TargetDevice.RangeStart -and $TargetDevice.RangeStart -ge 0 -and $TargetDevice.RangeEnd -gt $TargetDevice.RangeStart) {
+        $expCompLen = ($TargetDevice.RangeEnd - $TargetDevice.RangeStart + 1)
+        Write-Info ("启用极速分片直拉模式（仅需下载 {0:F2} MiB，无需下载完整压缩包）..." -f ($expCompLen / 1MB))
+        $rangeTmp   = "$OutFile.range.deflate"
+        $inflateTmp = "$OutFile.inflating"
+        try {
+            $rcands = Get-MirrorCandidates -Url $TargetDevice.ImgUrl
+            for ($ri = 0; $ri -lt $rcands.Length; $ri++) {
+                $cand = $rcands[$ri]
+                $minKbps = if ($ri -lt ($rcands.Length - 1)) { 16 } else { 0 }
+                Remove-Item -LiteralPath $rangeTmp, $inflateTmp -Force -ErrorAction SilentlyContinue
+                Write-Info "尝试分片直拉: $cand"
+                $dlErr = ""
+                $code = [PablAutoRelock.CryptoHelper]::DownloadFileWithProgress($cand, $rangeTmp, 10000, 20000, [long]$TargetDevice.RangeStart, [long]$TargetDevice.RangeEnd, $minKbps, [ref]$dlErr)
+                if ($code -eq 206 -and (Test-Path -LiteralPath $rangeTmp) -and (Get-Item -LiteralPath $rangeTmp).Length -eq $expCompLen) {
+                    $infErr = ""
+                    if ([PablAutoRelock.CryptoHelper]::RawDeflateFileToFile($rangeTmp, $inflateTmp, [ref]$infErr)) {
+                        $got = [PablAutoRelock.CryptoHelper]::Sha256File($inflateTmp)
+                        if ([string]::IsNullOrWhiteSpace($TargetDevice.Sha256) -or $got.Equals($TargetDevice.Sha256, [StringComparison]::OrdinalIgnoreCase)) {
+                            Move-Item -LiteralPath $inflateTmp -Destination $OutFile -Force
+                            Write-Ok "极速分片直拉、解压并校验完成: $(Split-Path -Leaf $OutFile)"
+                            return $true
+                        }
+                        Write-Warn "分片解压后 SHA-256 不匹配，切换下一节点..."
+                    } else {
+                        Write-Warn "分片解压失败 ($infErr)，切换下一节点..."
+                    }
+                } else {
+                    Write-Warn "分片节点失败 (code=$code, $dlErr)，切换下一节点..."
+                }
+            }
+        } finally {
+            Remove-Item -LiteralPath $rangeTmp, $inflateTmp -Force -ErrorAction SilentlyContinue
+        }
+        Write-Warn "分片直拉未成功，自动回退为完整压缩包下载提取..."
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($TargetDevice.ExtractZipEntry)) {
+        $zipTmp = "$OutFile.src.zip"
+        try {
+            $ok = Download-WithFallback -Url $TargetDevice.ImgUrl -OutFile $zipTmp -ExpectedSha256 "" -TimeoutSec 20
+            if (-not $ok) { return $false }
+            Write-Info "正在从 Release 压缩包提取 $($TargetDevice.ExtractZipEntry) 并校验 SHA-256..."
+            Extract-EntryFromNestedZip -ZipPath $zipTmp -EntryFileName $TargetDevice.ExtractZipEntry -OutFile $OutFile -ExpectedSha256 $TargetDevice.Sha256
+            return $true
+        } finally {
+            Remove-Item -LiteralPath $zipTmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+    return (Download-WithFallback -Url $TargetDevice.ImgUrl -OutFile $OutFile -ExpectedSha256 $TargetDevice.Sha256 -TimeoutSec 20)
 }
 
 function Fetch-OfficialManifest {
@@ -2285,12 +3264,12 @@ function Fetch-OfficialManifest {
     try {
         foreach ($cand in (Get-MirrorCandidates -Url $UpdateJsonUrl)) {
             try {
-                $resp = Invoke-WebRequest -Uri $cand -UseBasicParsing -TimeoutSec 12 -Headers @{ "User-Agent" = "pabl-fb-auto-relock/1.0" }
-                $txt = $resp.Content
+                $resp = Invoke-WebRequest -Uri $cand -UseBasicParsing -TimeoutSec 12 -Headers @{ "User-Agent" = "pabl-fb-auto-relock/3.1" }
+                $txt = if ($resp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($resp.Content) } else { [string]$resp.Content }
                 $obj = $txt | ConvertFrom-Json
                 if ($obj -and $obj.devices -and $obj.version) {
                     [System.IO.File]::WriteAllText($cachePath, $txt, [System.Text.UTF8Encoding]::new($false))
-                    return @{ Manifest = $obj; Source = "在线同步最新官方清单 ($($obj.version))" }
+                    return @{ Manifest = $obj; Source = "在线同步官方清单 ($($obj.version))" }
                 }
             } catch {}
         }
@@ -2308,22 +3287,306 @@ function Fetch-OfficialManifest {
     return @{ Manifest = ($FallbackManifestJson | ConvertFrom-Json); Source = "内置兜底官方清单 (v3.0.0)" }
 }
 
+function Parse-NightlySha256Sums {
+    param([string]$Text)
+    $images = @{}
+    $otaSha = ""
+    $maxDate = ""
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return @{ Images = $images; OtaZipSha256 = ""; Date = "" }
+    }
+    foreach ($rawLine in ($Text -split "`r?`n")) {
+        $line = $rawLine.Trim()
+        if ($line -match "^([0-9a-fA-F]{64})\s+\*?(\S+)$") {
+            $sha = $Matches[1].ToLowerInvariant()
+            $fname = $Matches[2]
+            if ($fname -eq "pabl_ota_bridge.zip") {
+                $otaSha = $sha
+            } elseif ($fname -match "^PABL-FB_([A-Z0-9]+)_(\d{8})\.img$") {
+                $tag = $Matches[1].ToUpperInvariant()
+                $dt = $Matches[2]
+                if ((-not $images.ContainsKey($tag)) -or ($dt -gt $images[$tag].Date)) {
+                    $images[$tag] = [PSCustomObject]@{
+                        FileName = $fname
+                        Date     = $dt
+                        Sha256   = $sha
+                        ImgUrl   = "$NightlyBaseUrl/$fname"
+                    }
+                }
+                if ($dt -gt $maxDate) { $maxDate = $dt }
+            }
+        }
+    }
+    return @{ Images = $images; OtaZipSha256 = $otaSha; Date = $maxDate }
+}
+
+function Get-NightlyProductTag {
+    param([string]$Spec)
+    if ([string]::IsNullOrWhiteSpace($Spec)) { return "" }
+    $leaf = ($Spec -split "/")[-1]
+    $parts = $leaf -split "-"
+    return $parts[$parts.Length - 1].ToUpperInvariant()
+}
+
+function Fetch-NightlyManifest {
+    param($Manifest = $null)
+    $cachePath = Join-Path $DownloadDir "nightly_sha256sums.txt"
+    $prevProgress = $ProgressPreference
+    $ProgressPreference = "SilentlyContinue"
+    try {
+        foreach ($cand in (Get-MirrorCandidates -Url $NightlySumsUrl)) {
+            try {
+                $resp = Invoke-WebRequest -Uri $cand -UseBasicParsing -TimeoutSec 12 -Headers @{ "User-Agent" = "pabl-fb-auto-relock/3.1" }
+                $txt = if ($resp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($resp.Content) } else { [string]$resp.Content }
+                $parsed = Parse-NightlySha256Sums -Text $txt
+                if ($parsed.Images.Count -gt 0) {
+                    [System.IO.File]::WriteAllText($cachePath, $txt, [System.Text.UTF8Encoding]::new($false))
+                    return @{ Data = $parsed; Label = "Nightly ($($parsed.Date))" }
+                }
+            } catch {}
+        }
+    } finally {
+        $ProgressPreference = $prevProgress
+    }
+    if (Test-Path -LiteralPath $cachePath) {
+        try {
+            $txt = Get-Content -LiteralPath $cachePath -Raw -Encoding UTF8
+            $parsed = Parse-NightlySha256Sums -Text $txt
+            if ($parsed.Images.Count -gt 0) {
+                return @{ Data = $parsed; Label = "本地缓存Nightly ($($parsed.Date))" }
+            }
+        } catch {}
+    }
+    $fb = Parse-NightlySha256Sums -Text $FallbackNightlySumsText
+    return @{ Data = $fb; Label = "内置兜底Nightly ($($fb.Date))" }
+}
+
 function Get-SupportedNoAvbDevices {
-    param($Manifest)
+    param($Manifest, $NightlyData = $null)
+    $liveSpecs = @{}
     $result = New-Object System.Collections.Generic.List[object]
+    $hasNightly = ($null -ne $NightlyData -and $null -ne $NightlyData.Images)
+    $otaUrl = if ($hasNightly -and (-not [string]::IsNullOrWhiteSpace($NightlyData.OtaZipSha256))) { "$NightlyBaseUrl/pabl_ota_bridge.zip" } else { "" }
+    $otaSha = if ($hasNightly -and $NightlyData.OtaZipSha256) { $NightlyData.OtaZipSha256 } else { "" }
+    $otaVer = if ($otaUrl) { if ($NightlyData.Date) { "nightly_$($NightlyData.Date)" } else { "nightly" } } else { "" }
+
     $props = $Manifest.devices.PSObject.Properties | Sort-Object Name
     foreach ($p in $props) {
         $spec = $p.Name
+        $liveSpecs[$spec] = $true
         if ($NonNoAvbSpecs.ContainsKey($spec)) { continue }
         $info = $p.Value
         $disp = if ($DeviceDisplayNames.ContainsKey($spec)) { $DeviceDisplayNames[$spec] } else { "$spec ($($info.aliases -join ' / '))" }
+        $stableImgName = if ($info.imgUrl) { Split-Path -Leaf $info.imgUrl } else { "" }
+        $tag = Get-NightlyProductTag -Spec $spec
+
+        if ($hasNightly -and (-not [string]::IsNullOrWhiteSpace($tag)) -and $NightlyData.Images.ContainsKey($tag)) {
+            $nimg = $NightlyData.Images[$tag]
+            $result.Add([PSCustomObject]@{
+                Spec                = $spec
+                Display             = $disp
+                Version             = "nightly-$($nimg.Date)"
+                Channel             = "nightly"
+                ImgUrl              = $nimg.ImgUrl
+                ImgFileName         = $nimg.FileName
+                ExtractZipEntry     = ""
+                RangeStart          = [long]-1
+                RangeEnd            = [long]-1
+                Sha256              = $nimg.Sha256
+                FallbackImgUrl      = $info.imgUrl
+                FallbackImgFileName = $stableImgName
+                FallbackSha256      = $info.sha256
+                FallbackVersion     = $info.version
+                OtaZipUrl           = $otaUrl
+                OtaZipSha256        = $otaSha
+                OtaZipVersion       = $otaVer
+                Aliases             = @($info.aliases)
+                Category            = "SUPPORTED"
+                Note                = ""
+                LocalImgPath        = ""
+            })
+        } else {
+            $result.Add([PSCustomObject]@{
+                Spec                = $spec
+                Display             = $disp
+                Version             = $info.version
+                Channel             = "stable"
+                ImgUrl              = $info.imgUrl
+                ImgFileName         = $stableImgName
+                ExtractZipEntry     = ""
+                RangeStart          = [long]-1
+                RangeEnd            = [long]-1
+                Sha256              = $info.sha256
+                FallbackImgUrl      = ""
+                FallbackImgFileName = ""
+                FallbackSha256      = ""
+                FallbackVersion     = ""
+                OtaZipUrl           = $otaUrl
+                OtaZipSha256        = $otaSha
+                OtaZipVersion       = $otaVer
+                Aliases             = @($info.aliases)
+                Category            = "SUPPORTED"
+                Note                = ""
+                LocalImgPath        = ""
+            })
+        }
+    }
+    if ($hasNightly) {
+        foreach ($nd in $NightlyDeviceDefs) {
+            if ($liveSpecs.ContainsKey($nd.Spec) -or $NonNoAvbSpecs.ContainsKey($nd.Spec)) { continue }
+            $tag = $nd.ProductTag.ToUpperInvariant()
+            if (-not $NightlyData.Images.ContainsKey($tag)) { continue }
+            $nimg = $NightlyData.Images[$tag]
+            $liveSpecs[$nd.Spec] = $true
+            $disp = if ($DeviceDisplayNames.ContainsKey($nd.Spec)) { $DeviceDisplayNames[$nd.Spec] } else { "$($nd.Spec) ($($nd.Aliases -join ' / '))" }
+            $nver = "nightly-$($nimg.Date)"
+            $result.Add([PSCustomObject]@{
+                Spec                = $nd.Spec
+                Display             = $disp
+                Version             = $nver
+                Channel             = "nightly"
+                ImgUrl              = $nimg.ImgUrl
+                ImgFileName         = $nimg.FileName
+                ExtractZipEntry     = ""
+                RangeStart          = [long]-1
+                RangeEnd            = [long]-1
+                Sha256              = $nimg.Sha256
+                FallbackImgUrl      = ""
+                FallbackImgFileName = ""
+                FallbackSha256      = ""
+                FallbackVersion     = ""
+                OtaZipUrl           = $otaUrl
+                OtaZipSha256        = $otaSha
+                OtaZipVersion       = $otaVer
+                Aliases             = @($nd.Aliases)
+                Category            = "SUPPORTED"
+                Note                = $nd.Note
+                LocalImgPath        = ""
+            })
+        }
+    }
+    foreach ($cd in $CommunitySupportedDevices) {
+        if ($liveSpecs.ContainsKey($cd.Spec) -or $NonNoAvbSpecs.ContainsKey($cd.Spec)) { continue }
+        $liveSpecs[$cd.Spec] = $true
+        $disp = if ($DeviceDisplayNames.ContainsKey($cd.Spec)) { $DeviceDisplayNames[$cd.Spec] } else { "$($cd.Spec) ($($cd.Aliases -join ' / '))" }
+        $ctag = Get-NightlyProductTag -Spec $cd.Spec
+        if ($hasNightly -and (-not [string]::IsNullOrWhiteSpace($ctag)) -and $NightlyData.Images.ContainsKey($ctag)) {
+            $nimg = $NightlyData.Images[$ctag]
+            $result.Add([PSCustomObject]@{
+                Spec                = $cd.Spec
+                Display             = $disp
+                Version             = "nightly-$($nimg.Date)"
+                Channel             = "nightly"
+                ImgUrl              = $nimg.ImgUrl
+                ImgFileName         = $nimg.FileName
+                ExtractZipEntry     = ""
+                RangeStart          = [long]-1
+                RangeEnd            = [long]-1
+                Sha256              = $nimg.Sha256
+                FallbackImgUrl      = ""
+                FallbackImgFileName = ""
+                FallbackSha256      = ""
+                FallbackVersion     = ""
+                OtaZipUrl           = $otaUrl
+                OtaZipSha256        = $otaSha
+                OtaZipVersion       = $otaVer
+                Aliases             = @($cd.Aliases)
+                Category            = "SUPPORTED"
+                Note                = $cd.Note
+                LocalImgPath        = ""
+            })
+        } else {
+            $result.Add([PSCustomObject]@{
+                Spec                = $cd.Spec
+                Display             = $disp
+                Version             = $cd.Version
+                Channel             = "community"
+                ImgUrl              = $cd.ImgUrl
+                ImgFileName         = $cd.ImgFileName
+                ExtractZipEntry     = $cd.ExtractZipEntry
+                RangeStart          = $cd.RangeStart
+                RangeEnd            = $cd.RangeEnd
+                Sha256              = $cd.Sha256
+                FallbackImgUrl      = ""
+                FallbackImgFileName = ""
+                FallbackSha256      = ""
+                FallbackVersion     = ""
+                OtaZipUrl           = $otaUrl
+                OtaZipSha256        = $otaSha
+                OtaZipVersion       = $otaVer
+                Aliases             = @($cd.Aliases)
+                Category            = "SUPPORTED"
+                Note                = $cd.Note
+                LocalImgPath        = ""
+            })
+        }
+    }
+    $sorted = New-Object System.Collections.Generic.List[object]
+    foreach ($item in ($result | Sort-Object Spec)) { $sorted.Add($item) }
+    return $sorted
+}
+
+function Get-PendingNoAvbDevices {
+    param($Manifest, $NightlyData = $null)
+    $liveSpecs = @{}
+    foreach ($p in $Manifest.devices.PSObject.Properties) {
+        $liveSpecs[$p.Name] = $true
+    }
+    if ($NightlyData -and $NightlyData.Images) {
+        foreach ($nd in $NightlyDeviceDefs) {
+            if ($NightlyData.Images.ContainsKey($nd.ProductTag.ToUpperInvariant())) {
+                $liveSpecs[$nd.Spec] = $true
+            }
+        }
+    }
+    foreach ($cd in $CommunitySupportedDevices) {
+        $liveSpecs[$cd.Spec] = $true
+    }
+    $result = New-Object System.Collections.Generic.List[object]
+    foreach ($nd in $NightlyDeviceDefs) {
+        if ($liveSpecs.ContainsKey($nd.Spec) -or $NonNoAvbSpecs.ContainsKey($nd.Spec)) { continue }
+        $disp = if ($DeviceDisplayNames.ContainsKey($nd.Spec)) { $DeviceDisplayNames[$nd.Spec] } else { "$($nd.Spec) ($($nd.Aliases -join ' / '))" }
         $result.Add([PSCustomObject]@{
-            Spec    = $spec
-            Display = $disp
-            Version = $info.version
-            ImgUrl  = $info.imgUrl
-            Sha256  = $info.sha256
-            Aliases = @($info.aliases)
+            Spec            = $nd.Spec
+            Display         = $disp
+            Version         = "local-build"
+            Channel         = "pending"
+            ImgUrl          = ""
+            ImgFileName     = ""
+            ExtractZipEntry = ""
+            RangeStart      = [long]-1
+            RangeEnd        = [long]-1
+            Sha256          = ""
+            OtaZipUrl       = ""
+            OtaZipSha256    = ""
+            OtaZipVersion   = ""
+            Aliases         = @($nd.Aliases)
+            Category        = "PENDING_RELEASE"
+            Note            = $nd.Note
+            LocalImgPath    = ""
+        })
+    }
+    foreach ($pd in $PendingDeviceDefs) {
+        if ($liveSpecs.ContainsKey($pd.Spec) -or $NonNoAvbSpecs.ContainsKey($pd.Spec)) { continue }
+        $disp = if ($DeviceDisplayNames.ContainsKey($pd.Spec)) { $DeviceDisplayNames[$pd.Spec] } else { "$($pd.Spec) ($($pd.Aliases -join ' / '))" }
+        $result.Add([PSCustomObject]@{
+            Spec            = $pd.Spec
+            Display         = $disp
+            Version         = "local-build"
+            Channel         = "pending"
+            ImgUrl          = ""
+            ImgFileName     = ""
+            ExtractZipEntry = ""
+            RangeStart      = [long]-1
+            RangeEnd        = [long]-1
+            Sha256          = ""
+            OtaZipUrl       = ""
+            OtaZipSha256    = ""
+            OtaZipVersion   = ""
+            Aliases         = @($pd.Aliases)
+            Category        = $pd.Category
+            Note            = $pd.Note
+            LocalImgPath    = ""
         })
     }
     return $result
@@ -2333,7 +3596,7 @@ function Get-SupportedNoAvbDevices {
 # 3. 开屏横幅与支持机型列表（严格按要求置顶显示）
 # ==============================================================================
 function Show-BannerAndDevices {
-    param($Manifest, [string]$ManifestSource, $SupportedList)
+    param($Manifest, [string]$ManifestSource, $SupportedList, $PendingList = @())
     Clear-Host
     Set-ScriptWindowTitle -Title $WindowTitleText
 
@@ -2352,9 +3615,21 @@ function Show-BannerAndDevices {
     $idx = 1
     foreach ($d in $SupportedList) {
         $aliasStr = ($d.Aliases -join ", ")
-        Write-Host ("  [{0}] [OK] {1}" -f $idx, $d.Display) -ForegroundColor Green
-        Write-Host ("        档案: {0} | 识别代号: {1}" -f $d.Spec, $aliasStr) -ForegroundColor DarkGray
+        $chTag = if ($d.Channel -eq "nightly") { "[OK][Nightly]" } else { "[OK]" }
+        Write-Host ("  [{0}] {1} {2}" -f $idx, $chTag, $d.Display) -ForegroundColor Green
+        Write-Host ("        档案: {0} | 版本: {1} | 识别代号: {2}" -f $d.Spec, $d.Version, $aliasStr) -ForegroundColor DarkGray
         $idx++
+    }
+    if ($PendingList -and $PendingList.Count -gt 0) {
+        Write-Host "--------------------------------------------------------------------------------" -ForegroundColor DarkGray
+        Write-Host "【上游 v3.1.0 已合入机型(待官方发版自动解锁)】(发版前也可配 -LocalPablImg 导入自建镜像)" -ForegroundColor Cyan
+        foreach ($p in $PendingList) {
+            $tag = if ($p.Category -eq "COMMUNITY_RESERVED") { "[社区预留]" } else { "[v3.1.0待发版]" }
+            $color = if ($p.Category -eq "COMMUNITY_RESERVED") { "Yellow" } else { "Cyan" }
+            $aliasStr = ($p.Aliases -join ", ")
+            Write-Host ("  [-] {0} {1}" -f $tag, $p.Display) -ForegroundColor $color
+            Write-Host ("        档案: {0} | 识别代号: {1}" -f $p.Spec, $aliasStr) -ForegroundColor DarkGray
+        }
     }
     Write-Host "--------------------------------------------------------------------------------" -ForegroundColor DarkGray
     Write-Host "  [!] [不支持] 不支持伪回锁: Xiaomi 12S (sm8475/xiaomi-mayfly) —— 官方仅支持 AVB2 透传" -ForegroundColor DarkYellow
@@ -2717,7 +3992,7 @@ function Read-DeviceIdentity {
 }
 
 function Match-DeviceAgainstManifest {
-    param($Identity, $SupportedList, $Manifest)
+    param($Identity, $SupportedList, $Manifest, $PendingList = @())
 
     # 先检查是否命中明确不支持 NO_AVB 的机型（如 xiaomi-mayfly）
     $mayflyAliases = @("mayfly", "2206123SC", "L3S", "Xiaomi 12S", "xiaomi-mayfly", "sm8475/xiaomi-mayfly")
@@ -2739,11 +4014,52 @@ function Match-DeviceAgainstManifest {
             }
         }
     }
+
+    foreach ($pdev in $PendingList) {
+        $allTokens = @($pdev.Spec, ($pdev.Spec -split "/")[-1]) + $pdev.Aliases
+        foreach ($c in $Identity.Candidates) {
+            foreach ($tok in $allTokens) {
+                if ($c.Equals($tok, [StringComparison]::OrdinalIgnoreCase)) {
+                    return [PSCustomObject]@{ Status = $pdev.Category; Device = $pdev; MatchedToken = $c; Spec = $pdev.Spec }
+                }
+            }
+        }
+    }
+
     return [PSCustomObject]@{ Status = "UNSUPPORTED"; Device = $null; MatchedToken = ""; Spec = "" }
 }
 
+function Test-SocPlatformMismatch {
+    param($Identity, [string]$DeviceSpec)
+    if ($Identity.Mode -ne "adb") { return $null }
+    $soc = ($Identity.Props["ro.soc.model"] + " " + $Identity.Props["ro.board.platform"]).ToUpperInvariant()
+    if ($DeviceSpec.StartsWith("sm8750/") -and ($soc -match "MT\d{4}|EXYNOS|KIRIN|TENSOR|SM8450|SM8475|SM8550|SM8650|SM8735")) {
+        return [PSCustomObject]@{ Expected = "SM8750"; Actual = $soc }
+    }
+    if ($DeviceSpec.StartsWith("sm8735/") -and ($soc -match "MT\d{4}|EXYNOS|KIRIN|TENSOR|SM8450|SM8475|SM8550|SM8650|SM8750")) {
+        return [PSCustomObject]@{ Expected = "SM8735"; Actual = $soc }
+    }
+    return $null
+}
+
+function Confirm-DeviceSpecialNotes {
+    param([string]$DeviceSpec)
+    if ($DeviceSpecialNotes.ContainsKey($DeviceSpec)) {
+        Write-Host ""
+        Write-Host "======================= 【该机型重要专项提示】 =======================" -ForegroundColor Yellow
+        foreach ($n in $DeviceSpecialNotes[$DeviceSpec]) {
+            Write-Host "  $n" -ForegroundColor Yellow
+        }
+        Write-Host "======================================================================" -ForegroundColor Yellow
+        $ans = Read-Host "请仔细阅读上方机型提示，确认已知晓并满足条件后输入 yes 继续（其他任意输入退出）"
+        if ($ans.Trim().ToLowerInvariant() -ne "yes") {
+            throw "用户未确认该机型专项前置要求，已安全中止（未对手机做任何修改）。"
+        }
+    }
+}
+
 function Resolve-TargetDeviceWithGuard {
-    param($Identity, $SupportedList, $Manifest)
+    param($Identity, $SupportedList, $Manifest, $PendingList = @())
 
     Write-Host ""
     Write-Host "【设备识别信息】" -ForegroundColor Cyan
@@ -2762,41 +4078,89 @@ function Resolve-TargetDeviceWithGuard {
         Write-Warn "检测到 ro.product.device 与 ro.product.vendor.device 不一致，疑似手机安装了机型伪装模块！"
     }
 
-    $match = Match-DeviceAgainstManifest -Identity $Identity -SupportedList $SupportedList -Manifest $Manifest
+    $match = Match-DeviceAgainstManifest -Identity $Identity -SupportedList $SupportedList -Manifest $Manifest -PendingList $PendingList
 
     if ($match.Status -eq "SUPPORTED") {
         $dev = $match.Device
         Write-Ok "自动识别成功！目标机型: $($dev.Display)  [匹配特征: $($match.MatchedToken)]"
 
-        # 额外交叉检查 SoC 平台（防伪装模块把其他芯片设备伪装成 SM8750 机型）
-        if ($Identity.Mode -eq "adb" -and $dev.Spec.StartsWith("sm8750/")) {
-            $soc = ($Identity.Props["ro.soc.model"] + " " + $Identity.Props["ro.board.platform"]).ToUpperInvariant()
-            if ($soc -match "MT\d{4}|EXYNOS|KIRIN|TENSOR|SM8450|SM8475|SM8550|SM8650") {
-                Write-Host ""
-                Write-Host "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" -ForegroundColor Red
-                Write-Host "[严重警报] 机型名称看似匹配 $($dev.Spec)，但底层 SoC/平台 ($soc) 不符合 SM8750！" -ForegroundColor Red
-                Write-Host "您可能安装了将其他手机伪装为该机型的模块！强行刷入必变黑砖！" -ForegroundColor Red
-                Write-Host "如装了伪装机型等模块导致识别错误，确认自己为支持机型，可按回车继续" -ForegroundColor Yellow
-                Write-Host "（若非真实 SM8750 支持机型，请立刻关闭本窗口退出！）" -ForegroundColor Red
-                Write-Host "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" -ForegroundColor Red
-                [void](Read-Host "按回车继续手动选择真实机型，或直接按 Ctrl+C / 关闭窗口退出")
-                return Select-DeviceManually -SupportedList $SupportedList
-            }
+        # 额外交叉检查 SoC 平台（防伪装模块把其他芯片设备伪装成支持机型）
+        $socMis = Test-SocPlatformMismatch -Identity $Identity -DeviceSpec $dev.Spec
+        if ($socMis) {
+            Write-Host ""
+            Write-Host "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" -ForegroundColor Red
+            Write-Host "[严重警报] 机型名称看似匹配 $($dev.Spec)，但底层 SoC/平台 ($($socMis.Actual)) 不符合 $($socMis.Expected)！" -ForegroundColor Red
+            Write-Host "您可能安装了将其他手机伪装为该机型的模块！强行刷入必变黑砖！" -ForegroundColor Red
+            Write-Host "如装了伪装机型等模块导致识别错误，确认自己为支持机型，可按回车继续" -ForegroundColor Yellow
+            Write-Host "（若非真实 $($socMis.Expected) 支持机型，请立刻关闭本窗口退出！）" -ForegroundColor Red
+            Write-Host "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" -ForegroundColor Red
+            [void](Read-Host "按回车继续手动选择真实机型，或直接按 Ctrl+C / 关闭窗口退出")
+            return Select-DeviceManually -SupportedList $SupportedList -PendingList $PendingList
         }
 
-        if ($DeviceSpecialNotes.ContainsKey($dev.Spec)) {
-            Write-Host ""
-            Write-Host "======================= 【该机型重要专项警告】 =======================" -ForegroundColor Yellow
-            foreach ($n in $DeviceSpecialNotes[$dev.Spec]) {
-                Write-Host "  $n" -ForegroundColor Yellow
-            }
-            Write-Host "======================================================================" -ForegroundColor Yellow
-            $ans = Read-Host "请确认你完全符合上述要求（输入 yes 继续，其他任意输入退出）"
-            if ($ans.Trim().ToLowerInvariant() -ne "yes") {
-                throw "用户未确认该机型专项前置要求，已安全中止（未对手机做任何修改）。"
-            }
+        Confirm-DeviceSpecialNotes -DeviceSpec $dev.Spec
+        if (-not [string]::IsNullOrWhiteSpace($LocalPablImg)) {
+            $dev.LocalImgPath = $LocalPablImg
         }
         return $dev
+    }
+
+    if ($match.Status -eq "PENDING_RELEASE" -or $match.Status -eq "COMMUNITY_RESERVED") {
+        $pdev = $match.Device
+        Write-Host ""
+        Write-Host "================================================================================" -ForegroundColor Yellow
+        if ($match.Status -eq "PENDING_RELEASE") {
+            Write-Host "[提示] 已识别到上游 v3.1.0 主干已合入机型: $($pdev.Display)  [匹配特征: $($match.MatchedToken)]" -ForegroundColor Cyan
+            Write-Host "       说明: $($pdev.Note)" -ForegroundColor Cyan
+            Write-Host "       官方 v3.1.0 Release 与 update.json 正式发布后，本脚本将自动解锁在线下载，无需更新脚本。" -ForegroundColor Gray
+        } else {
+            Write-Host "[提示] 已识别到社区独立审计预留机型: $($pdev.Display)  [匹配特征: $($match.MatchedToken)]" -ForegroundColor Yellow
+            Write-Host "       说明: $($pdev.Note)" -ForegroundColor Yellow
+            Write-Host "       严守上游 LICENSE 第 2.4 条，本脚本不提供也不搬运任何预编译固件。" -ForegroundColor Gray
+        }
+        Write-Host "================================================================================" -ForegroundColor Yellow
+
+        $socMis = Test-SocPlatformMismatch -Identity $Identity -DeviceSpec $pdev.Spec
+        if ($socMis) {
+            Write-Host ""
+            Write-Host "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" -ForegroundColor Red
+            Write-Host "[严重警报] 机型名称看似匹配 $($pdev.Spec)，但底层 SoC/平台 ($($socMis.Actual)) 不符合 $($socMis.Expected)！" -ForegroundColor Red
+            Write-Host "如装了伪装机型等模块导致识别错误，确认自己为支持机型，可按回车继续" -ForegroundColor Yellow
+            Write-Host "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" -ForegroundColor Red
+            [void](Read-Host "按回车继续手动选择真实机型，或直接按 Ctrl+C / 关闭窗口退出")
+            return Select-DeviceManually -SupportedList $SupportedList -PendingList $PendingList
+        }
+
+        $localPath = $LocalPablImg
+        if ([string]::IsNullOrWhiteSpace($localPath)) {
+            if ($DeviceSpecialNotes.ContainsKey($pdev.Spec)) {
+                foreach ($n in $DeviceSpecialNotes[$pdev.Spec]) {
+                    Write-Warn $n
+                }
+            }
+            Write-Host ""
+            Write-Host "您现在可以：" -ForegroundColor Cyan
+            Write-Host "  - 若已自行从源码编译该机型对应的 PABL-FB 镜像，可直接拖入本地 .img 路径继续（仍将强制校验 ARMd/_FVH 与 pabl_fb.device=$($pdev.Spec)）；"
+            Write-Host "  - 或命令行重新运行: 一键伪回锁.bat -LocalPablImg <本地镜像路径>"
+            Write-Host "  - 如装了伪装机型等模块导致识别错误，确认自己为支持机型，可输入 m 手动选择真实机型；" -ForegroundColor Yellow
+            Write-Host "  - 直接按回车退出（未对手机做任何修改）。"
+            $inPath = (Read-Host "请拖入本地自建 .img 路径（输入 m 手动选机型，留空直接安全退出）").Trim('"', "'", ' ')
+            if ([string]::IsNullOrWhiteSpace($inPath)) {
+                throw "当前机型尚未在官方 update.json 发布且未提供本地自建镜像，已安全退出（未对手机做任何修改）。"
+            }
+            if ($inPath.Equals("m", [StringComparison]::OrdinalIgnoreCase)) {
+                return Select-DeviceManually -SupportedList $SupportedList -PendingList $PendingList
+            }
+            if (-not (Test-Path -LiteralPath $inPath)) {
+                throw "指定的本地镜像文件不存在: $inPath（未对手机做任何修改）。"
+            }
+            $localPath = $inPath
+        }
+
+        Confirm-DeviceSpecialNotes -DeviceSpec $pdev.Spec
+        $pdev.LocalImgPath = $localPath
+        Write-Ok "已启用本地自建镜像通道: $($pdev.Display) <- $localPath"
+        return $pdev
     }
 
     # 不支持或仅 AVB2 透传（mayfly） -> 立即告警并暂停，附带伪装机型模块提示
@@ -2818,16 +4182,25 @@ function Resolve-TargetDeviceWithGuard {
     Write-Host ""
     [void](Read-Host "确认自己为支持机型请按回车继续（非支持机型请直接关闭窗口）")
 
-    return Select-DeviceManually -SupportedList $SupportedList
+    return Select-DeviceManually -SupportedList $SupportedList -PendingList $PendingList
 }
 
 function Select-DeviceManually {
-    param($SupportedList)
+    param($SupportedList, $PendingList = @())
     Write-Host ""
     Write-Host "【手动选择真实支持机型】请务必核对您的真实物理硬件型号：" -ForegroundColor Yellow
-    for ($i = 0; $i -lt $SupportedList.Count; $i++) {
-        $d = $SupportedList[$i]
-        Write-Host ("  [{0}] {1}  ({2})" -f ($i + 1), $d.Display, $d.Spec) -ForegroundColor Cyan
+    $allManual = New-Object System.Collections.Generic.List[object]
+    foreach ($d in $SupportedList) { $allManual.Add($d) }
+    foreach ($p in $PendingList) { $allManual.Add($p) }
+
+    for ($i = 0; $i -lt $allManual.Count; $i++) {
+        $d = $allManual[$i]
+        if ($d.Category -eq "SUPPORTED") {
+            Write-Host ("  [{0}] {1}  ({2})" -f ($i + 1), $d.Display, $d.Spec) -ForegroundColor Cyan
+        } else {
+            $tag = if ($d.Category -eq "COMMUNITY_RESERVED") { "[社区预留/需本地镜像]" } else { "[v3.1.0待发版/需本地镜像]" }
+            Write-Host ("  [{0}] {1} {2}  ({3})" -f ($i + 1), $tag, $d.Display, $d.Spec) -ForegroundColor Yellow
+        }
     }
     Write-Host "  [0] 退出脚本（安全放弃）" -ForegroundColor Gray
 
@@ -2836,10 +4209,10 @@ function Select-DeviceManually {
         throw "用户选择退出（未对手机做任何修改）。"
     }
     $idx = 0
-    if (-not ([int]::TryParse($pick, [ref]$idx) -and $idx -ge 1 -and $idx -le $SupportedList.Count)) {
+    if (-not ([int]::TryParse($pick, [ref]$idx) -and $idx -ge 1 -and $idx -le $allManual.Count)) {
         throw "输入序号无效，已安全退出（未对手机做任何修改）。"
     }
-    $chosen = $SupportedList[$idx - 1]
+    $chosen = $allManual[$idx - 1]
     $shortTag = ($chosen.Spec -split "/")[-1]
 
     Write-Warn "二次安全防误操作确认：您手动选择了 $($chosen.Display)"
@@ -2852,6 +4225,20 @@ function Select-DeviceManually {
     if (-not $confirm.Trim().Equals($shortTag, [StringComparison]::OrdinalIgnoreCase)) {
         throw "机型代号确认不匹配，已安全退出（未对手机做任何修改）。"
     }
+
+    if ($chosen.Category -ne "SUPPORTED") {
+        $lp = $LocalPablImg
+        if ([string]::IsNullOrWhiteSpace($lp)) {
+            $lp = (Read-Host "该机型尚未在官方 update.json 发布，请拖入本地自建 .img 路径（留空安全退出）").Trim('"', "'", ' ')
+        }
+        if ([string]::IsNullOrWhiteSpace($lp) -or -not (Test-Path -LiteralPath $lp)) {
+            throw "未提供有效的本地自建镜像，已安全退出（未对手机做任何修改）。"
+        }
+        $chosen.LocalImgPath = $lp
+    } elseif (-not [string]::IsNullOrWhiteSpace($LocalPablImg)) {
+        $chosen.LocalImgPath = $LocalPablImg
+    }
+
     Write-Ok "已手动锁定目标机型: $($chosen.Display)"
     return $chosen
 }
@@ -2893,9 +4280,14 @@ PABL-FB 自动化伪回锁 —— 失败排障与救砖指南（请妥善保管�
 【第 1 步】偶发竞态重试：
   长按「电源键 + 音量下」10~15 秒强制重启一次，看是否正常进入 PABL-FB 界面。
 
-【第 2 步】若持续报错（常见原因：当前系统版本的 ABL/XBL 不支持 NO_AVB）：
+【第 2 步】若持续报错（常见原因：当前系统版本的 ABL/XBL 不支持 NO_AVB，如澎湃 4 / 2026-02+ 新版 abl）：
   - Redmi K90 Ultra (warsaw) 必须使用 3.0.302.0 版本的 ABL 和 XBL！
-  - 其他机型若系统较新，建议使用 2026 年 2 月前发布的原厂线刷包中的 abl / xbl。
+  - Xiaomi 15 Pro (haotian) 澎湃 4 / 2026-02+ 须配 2026-01 官方签名 abl (ARB=0)。
+  - Xiaomi 15 (dada) OS4.0.5.0 须配 2026-01-30 官方签名 abl (ARB=0，无需 xbl)。
+  - Xiaomi 15 Ultra (xuanyuan) OS4.0.5.0+ 须配 OS4.0.4.0 官方签名 abl (保留原版 xbl，先核对 ARB)。
+  - Redmi Turbo 4 Pro (onyx) 须使用 OS3.0.11.0.WOLCNXM (3.0.306.0) 官方签名 abl (无需 xbl，确认 A 槽)。
+  - Redmi K80 Pro (miro) OS4.0.4.0 须配 OS3.0.5.0.WOMCNXM 官方签名 abl (保留原版 xbl，先核对 ARB)。
+  - 开机 Root 模式下可运行 一键伪回锁.bat -FlashAblXbl 自动备份并安全刷入兼容的官方签名 abl/xbl。
   - 若想先恢复原厂正常开机：
     1) 手机关机或重启时长按「音量下」进入原厂 Fastboot（兔子/黑屏 Fastboot）；
     2) 电脑运行本脚本的「一键还原原厂」（或直接打开命令提示符在下方备份目录执行）：
@@ -2940,6 +4332,7 @@ PABL-FB 自动化伪回锁 —— 失败排障与救砖指南（请妥善保管�
 
 function Show-FailureRecoveryAdvice {
     param([string]$ErrorMessage)
+    Write-LogLine "ERROR: $ErrorMessage"
     Write-Host ""
     Write-Host "================================================================================" -ForegroundColor Red
     Write-Host "【操作中断 / 失败提示与应对方案】" -ForegroundColor Red
@@ -3318,32 +4711,72 @@ function Invoke-AdbAutoRelock {
         }
     }
 
-    # 4. 下载并三重校验原作者官方 PABL-FB 固件与 OTA Bridge 模块
-    Write-Info "步骤 [3/7] 正在从原作者官方 GitHub Release 获取最新固件 ($($TargetDevice.Version))..."
-    $imgFileName = Split-Path -Leaf $TargetDevice.ImgUrl
-    $pablImgLocal = Join-Path $DownloadDir $imgFileName
-    $dlOk = Download-WithFallback -Url $TargetDevice.ImgUrl -OutFile $pablImgLocal -ExpectedSha256 $TargetDevice.Sha256
-    if (-not $dlOk) {
-        Write-Warn "自动下载失败！如果您本地已从原作者 Release 手动下载了 $imgFileName，可直接拖入其路径（或直接回车退出）"
-        $manualPath = (Read-Host "本地固件路径").Trim('"', "'", ' ')
-        if ([string]::IsNullOrWhiteSpace($manualPath) -or -not (Test-Path -LiteralPath $manualPath)) {
-            throw "未获取到官方 PABL-FB 固件镜像，已安全退出（未修改手机任何分区）。"
+    # 4. 获取并严格校验 PABL-FB 固件与 OTA Bridge 模块
+    $useLocalImg = -not [string]::IsNullOrWhiteSpace($TargetDevice.LocalImgPath)
+    if ($useLocalImg) {
+        Write-Info "步骤 [3/7] 使用本地自建 PABL-FB 镜像并执行严格格式与设备标识校验..."
+        $pablImgLocal = $TargetDevice.LocalImgPath
+        if (-not (Test-Path -LiteralPath $pablImgLocal)) {
+            throw "本地 PABL-FB 镜像文件不存在: $pablImgLocal"
         }
-        $pablImgLocal = $manualPath
+        $imgCheck = [PablAutoRelock.TrailingBootEngine]::ValidateFrontPablFile($pablImgLocal, $TargetDevice.Spec, "")
+        if (-not $imgCheck.Ok) {
+            throw "本地自建 PABL-FB 镜像安全校验未通过: $($imgCheck.Error)"
+        }
+        Write-Ok "本地自建 PABL-FB 镜像校验通过！(SHA-256=$($imgCheck.Sha256.Substring(0,16))... | BootImg v$($imgCheck.HeaderVersion) ARMd/_FVH [OK] | pabl_fb.device=$($imgCheck.DeviceSpec) [OK])"
+    } else {
+        Write-Info "步骤 [3/7] 正在从 GitHub Release 获取最新固件 ($($TargetDevice.Version))..."
+        $imgFileName = if (-not [string]::IsNullOrWhiteSpace($TargetDevice.ImgFileName)) { $TargetDevice.ImgFileName } else { Split-Path -Leaf $TargetDevice.ImgUrl }
+        $pablImgLocal = Join-Path $DownloadDir $imgFileName
+        $activeSha = $TargetDevice.Sha256
+        $dlOk = Download-TargetPablImage -TargetDevice $TargetDevice -OutFile $pablImgLocal
+        if ((-not $dlOk) -and (-not [string]::IsNullOrWhiteSpace($TargetDevice.FallbackImgUrl))) {
+            Write-Warn "上游 Nightly 固件下载失败，自动回退至官方稳定版 ($($TargetDevice.FallbackVersion))..."
+            $fbName = if (-not [string]::IsNullOrWhiteSpace($TargetDevice.FallbackImgFileName)) { $TargetDevice.FallbackImgFileName } else { Split-Path -Leaf $TargetDevice.FallbackImgUrl }
+            $fbLocal = Join-Path $DownloadDir $fbName
+            if (Download-WithFallback -Url $TargetDevice.FallbackImgUrl -OutFile $fbLocal -ExpectedSha256 $TargetDevice.FallbackSha256 -TimeoutSec 20) {
+                $pablImgLocal = $fbLocal
+                $activeSha = $TargetDevice.FallbackSha256
+                $dlOk = $true
+            }
+        }
+        if (-not $dlOk) {
+            Write-Warn "自动下载失败！如果您本地已手动下载了 $imgFileName（或对应 Release .zip 压缩包），可直接拖入其路径（或直接回车退出）"
+            $manualPath = (Read-Host "本地固件或压缩包路径").Trim('"', "'", ' ')
+            if ([string]::IsNullOrWhiteSpace($manualPath) -or -not (Test-Path -LiteralPath $manualPath)) {
+                throw "未获取到 PABL-FB 固件镜像，已安全退出（未修改手机任何分区）。"
+            }
+            if ($manualPath.EndsWith(".zip", [StringComparison]::OrdinalIgnoreCase) -and (-not [string]::IsNullOrWhiteSpace($TargetDevice.ExtractZipEntry))) {
+                Extract-EntryFromNestedZip -ZipPath $manualPath -EntryFileName $TargetDevice.ExtractZipEntry -OutFile $pablImgLocal -ExpectedSha256 $activeSha
+            } else {
+                $pablImgLocal = $manualPath
+            }
+        }
+
+        $imgCheck = [PablAutoRelock.TrailingBootEngine]::ValidateFrontPablFile($pablImgLocal, $TargetDevice.Spec, $activeSha)
+        if (-not $imgCheck.Ok) {
+            throw "PABL-FB 固件安全校验未通过: $($imgCheck.Error)"
+        }
+        Write-Ok "PABL-FB 固件三重校验全部通过！(SHA-256 [OK] | BootImg v$($imgCheck.HeaderVersion) ARMd/_FVH [OK] | pabl_fb.device=$($imgCheck.DeviceSpec) [OK])"
     }
 
-    $imgCheck = [PablAutoRelock.TrailingBootEngine]::ValidateFrontPablFile($pablImgLocal, $TargetDevice.Spec, $TargetDevice.Sha256)
-    if (-not $imgCheck.Ok) {
-        throw "官方 PABL-FB 固件安全校验未通过: $($imgCheck.Error)"
-    }
-    Write-Ok "PABL-FB 固件三重校验全部通过！(SHA-256 [OK] | BootImg v$($imgCheck.HeaderVersion) ARMd/_FVH [OK] | pabl_fb.device=$($imgCheck.DeviceSpec) [OK])"
-
-    # 顺带下载官方 pabl_ota_bridge.zip（用于开机后安装 OTA 辅助模块）
+    # 顺带下载官方 pabl_ota_bridge.zip（优先拉取上游 Nightly OTA Bridge 并校验 SHA-256，失败自动回退稳定版）
     $otaZipLocal = $null
-    if ($Manifest.zipUrl) {
-        $otaZipPath = Join-Path $DownloadDir "pabl_ota_bridge_$($Manifest.version).zip"
-        if (Download-WithFallback -Url $Manifest.zipUrl -OutFile $otaZipPath) {
+    $otaUrl = if (-not [string]::IsNullOrWhiteSpace($TargetDevice.OtaZipUrl)) { $TargetDevice.OtaZipUrl } else { $Manifest.zipUrl }
+    $otaVer = if (-not [string]::IsNullOrWhiteSpace($TargetDevice.OtaZipVersion)) { $TargetDevice.OtaZipVersion } else { $Manifest.version }
+    $otaSha = if (-not [string]::IsNullOrWhiteSpace($TargetDevice.OtaZipSha256)) { $TargetDevice.OtaZipSha256 } else { "" }
+    if (-not [string]::IsNullOrWhiteSpace($otaUrl)) {
+        $otaZipPath = Join-Path $DownloadDir "pabl_ota_bridge_$otaVer.zip"
+        if (Download-WithFallback -Url $otaUrl -OutFile $otaZipPath -ExpectedSha256 $otaSha) {
             $otaZipLocal = $otaZipPath
+        } elseif ((-not [string]::IsNullOrWhiteSpace($Manifest.zipUrl)) -and ($otaUrl -ne $Manifest.zipUrl)) {
+            Write-Warn "Nightly pabl_ota_bridge.zip 下载失败，自动回退至稳定版 ($($Manifest.version))..."
+            $fbOtaPath = Join-Path $DownloadDir "pabl_ota_bridge_$($Manifest.version).zip"
+            if (Download-WithFallback -Url $Manifest.zipUrl -OutFile $fbOtaPath -ExpectedSha256 "") {
+                $otaZipLocal = $fbOtaPath
+            } else {
+                Write-Warn "pabl_ota_bridge.zip 下载失败（不影响本次伪回锁刷入，开机后可自行前往原作者 Release 下载安装）。"
+            }
         } else {
             Write-Warn "pabl_ota_bridge.zip 下载失败（不影响本次伪回锁刷入，开机后可自行前往原作者 Release 下载安装）。"
         }
@@ -3507,15 +4940,36 @@ function Invoke-FastbootAutoRelock {
     $slot = ($Identity.Props["current-slot"] -replace "^_", "").ToLowerInvariant()
     if ($slot -ne "a" -and $slot -ne "b") { $slot = "a" }
 
-    # 下载并校验官方 PABL-FB 固件
-    $imgFileName = Split-Path -Leaf $TargetDevice.ImgUrl
-    $pablImgLocal = Join-Path $DownloadDir $imgFileName
-    if (-not (Download-WithFallback -Url $TargetDevice.ImgUrl -OutFile $pablImgLocal -ExpectedSha256 $TargetDevice.Sha256)) {
-        throw "无法下载官方 PABL-FB 固件镜像，请检查网络或配置镜像前缀。"
+    # 获取并严格校验 PABL-FB 固件（支持在线官方 Release 与 -LocalPablImg 本地自建镜像）
+    $useLocalImg = -not [string]::IsNullOrWhiteSpace($TargetDevice.LocalImgPath)
+    if ($useLocalImg) {
+        $pablImgLocal = $TargetDevice.LocalImgPath
+        if (-not (Test-Path -LiteralPath $pablImgLocal)) { throw "本地 PABL-FB 镜像不存在: $pablImgLocal" }
+        $imgCheck = [PablAutoRelock.TrailingBootEngine]::ValidateFrontPablFile($pablImgLocal, $TargetDevice.Spec, "")
+        if (-not $imgCheck.Ok) { throw "本地自建 PABL-FB 镜像安全校验失败: $($imgCheck.Error)" }
+        Write-Ok "本地自建 PABL-FB 镜像校验通过！(BootImg v$($imgCheck.HeaderVersion) ARMd/_FVH [OK] | pabl_fb.device=$($imgCheck.DeviceSpec) [OK])"
+    } else {
+        $imgFileName = if (-not [string]::IsNullOrWhiteSpace($TargetDevice.ImgFileName)) { $TargetDevice.ImgFileName } else { Split-Path -Leaf $TargetDevice.ImgUrl }
+        $pablImgLocal = Join-Path $DownloadDir $imgFileName
+        $activeSha = $TargetDevice.Sha256
+        $dlOk = Download-TargetPablImage -TargetDevice $TargetDevice -OutFile $pablImgLocal
+        if ((-not $dlOk) -and (-not [string]::IsNullOrWhiteSpace($TargetDevice.FallbackImgUrl))) {
+            Write-Warn "上游 Nightly 固件下载失败，自动回退至官方稳定版 ($($TargetDevice.FallbackVersion))..."
+            $fbName = if (-not [string]::IsNullOrWhiteSpace($TargetDevice.FallbackImgFileName)) { $TargetDevice.FallbackImgFileName } else { Split-Path -Leaf $TargetDevice.FallbackImgUrl }
+            $fbLocal = Join-Path $DownloadDir $fbName
+            if (Download-WithFallback -Url $TargetDevice.FallbackImgUrl -OutFile $fbLocal -ExpectedSha256 $TargetDevice.FallbackSha256 -TimeoutSec 20) {
+                $pablImgLocal = $fbLocal
+                $activeSha = $TargetDevice.FallbackSha256
+                $dlOk = $true
+            }
+        }
+        if (-not $dlOk) {
+            throw "无法下载 PABL-FB 固件镜像，请检查网络或配置镜像前缀。"
+        }
+        $imgCheck = [PablAutoRelock.TrailingBootEngine]::ValidateFrontPablFile($pablImgLocal, $TargetDevice.Spec, $activeSha)
+        if (-not $imgCheck.Ok) { throw $imgCheck.Error }
+        Write-Ok "PABL-FB 固件三重校验通过！"
     }
-    $imgCheck = [PablAutoRelock.TrailingBootEngine]::ValidateFrontPablFile($pablImgLocal, $TargetDevice.Spec, $TargetDevice.Sha256)
-    if (-not $imgCheck.Ok) { throw $imgCheck.Error }
-    Write-Ok "官方 PABL-FB 固件三重校验通过！"
 
     if ($isAlreadyPabl) {
         Write-Ok "检测到设备已处于 PABL-FB Fastboot 模式！"
@@ -3803,15 +5257,384 @@ function Invoke-FlashCustomAblXbl {
     }
 }
 
+function Find-PresetOldAblXblFiles {
+    param([string]$DeviceSpec)
+    $codename = (($DeviceSpec -split "-")[-1]).ToLowerInvariant()
+    $devDir = Join-Path $OldAblXblDir $codename
+    $ablPath = ""
+    $xblPath = ""
+    if (Test-Path -LiteralPath $devDir) {
+        $exactAbl = Join-Path $devDir "abl_old_${codename}.img"
+        if (Test-Path -LiteralPath $exactAbl) {
+            $ablPath = $exactAbl
+        } else {
+            $candAbl = Get-ChildItem -LiteralPath $devDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^abl.*\.(img|elf)$" } | Sort-Object Name | Select-Object -First 1
+            if ($candAbl) { $ablPath = $candAbl.FullName }
+        }
+
+        $exactXbl = Join-Path $devDir "xbl_old_${codename}.img"
+        if (Test-Path -LiteralPath $exactXbl) {
+            $xblPath = $exactXbl
+        } else {
+            $candXbl = Get-ChildItem -LiteralPath $devDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^xbl.*\.(img|elf|melf)$" } | Sort-Object Name | Select-Object -First 1
+            if ($candXbl) { $xblPath = $candXbl.FullName }
+        }
+    }
+    $catalogEntry = if ($XiaomiOldAblXblCatalog.ContainsKey($codename)) { $XiaomiOldAblXblCatalog[$codename] } else { $null }
+    return [PSCustomObject]@{
+        Codename     = $codename
+        Dir          = $devDir
+        AblPath      = $ablPath
+        XblPath      = $xblPath
+        HasLocalAny  = ((-not [string]::IsNullOrEmpty($ablPath)) -or (-not [string]::IsNullOrEmpty($xblPath)))
+        Catalog      = $catalogEntry
+        HasAny       = ((-not [string]::IsNullOrEmpty($ablPath)) -or (-not [string]::IsNullOrEmpty($xblPath)) -or ($null -ne $catalogEntry))
+    }
+}
+
+function Extract-XiaomiOldAblXblPart {
+    param(
+        [string]$Codename,
+        [string]$PartName,
+        $CatalogEntry,
+        $PartSpec,
+        [string]$OutFile
+    )
+    $outDir = Split-Path -Parent $OutFile
+    if (-not (Test-Path -LiteralPath $outDir)) {
+        New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+    }
+    if (Test-Path -LiteralPath $OutFile) {
+        $existSha = [PablAutoRelock.CryptoHelper]::Sha256File($OutFile)
+        if ($existSha.Equals($PartSpec.Sha256, [StringComparison]::OrdinalIgnoreCase)) {
+            Assert-ElfMagicFile -FilePath $OutFile
+            Write-Ok "本地缓存 $(Split-Path -Leaf $OutFile) SHA-256 校验通过，直接复用。"
+            return $true
+        }
+        Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+    }
+
+    $rangeStart = [long]$PartSpec.Offset
+    $rangeEnd   = $rangeStart + [long]$PartSpec.Length - 1
+    $xzTmp      = "$OutFile.range.xz"
+    $decTmp     = "$OutFile.decoding"
+    Write-Info ("正在从小米官方 CDN 流式提取 {0} ({1}，仅拉取 {2:F1} KiB)..." -f (Split-Path -Leaf $OutFile), $CatalogEntry.Version, ($PartSpec.Length / 1KB))
+
+    try {
+        for ($hi = 0; $hi -lt $XiaomiCdnHosts.Length; $hi++) {
+            $url = "$($XiaomiCdnHosts[$hi])/$($CatalogEntry.RelPath)"
+            $minKbps = if ($hi -lt ($XiaomiCdnHosts.Length - 1)) { 16 } else { 0 }
+            Remove-Item -LiteralPath $xzTmp, $decTmp -Force -ErrorAction SilentlyContinue
+            Write-Info "尝试小米官方节点: $($XiaomiCdnHosts[$hi]) ($PartName)"
+            $dlErr = ""
+            $code = [PablAutoRelock.CryptoHelper]::DownloadFileWithProgress($url, $xzTmp, 10000, 20000, $rangeStart, $rangeEnd, $minKbps, [ref]$dlErr)
+            if ($code -eq 206 -and (Test-Path -LiteralPath $xzTmp) -and (Get-Item -LiteralPath $xzTmp).Length -eq $PartSpec.Length) {
+                $xzErr = ""
+                if ([PablAutoRelock.XzLzma2Decoder]::DecompressXzFileToFile($xzTmp, $decTmp, [ref]$xzErr)) {
+                    $gotLen = (Get-Item -LiteralPath $decTmp).Length
+                    $gotSha = [PablAutoRelock.CryptoHelper]::Sha256File($decTmp)
+                    if ($gotLen -eq $PartSpec.Size -and $gotSha.Equals($PartSpec.Sha256, [StringComparison]::OrdinalIgnoreCase)) {
+                        Assert-ElfMagicFile -FilePath $decTmp
+                        Move-Item -LiteralPath $decTmp -Destination $OutFile -Force
+                        Write-Ok ("流式提取并校验通过: {0} ({1} B, SHA-256={2}...)" -f (Split-Path -Leaf $OutFile), $gotLen, $gotSha.Substring(0, 16))
+                        return $true
+                    }
+                    Write-Warn "解压结果校验不匹配 (len=$gotLen/$($PartSpec.Size), sha=$($gotSha.Substring(0,16))...)，切换下一节点..."
+                } else {
+                    Write-Warn "XZ/LZMA2 解压失败 ($xzErr)，切换下一节点..."
+                }
+            } else {
+                Write-Warn "小米 CDN 节点失败 (code=$code, $dlErr)，切换下一节点..."
+            }
+        }
+    } finally {
+        Remove-Item -LiteralPath $xzTmp, $decTmp -Force -ErrorAction SilentlyContinue
+    }
+    return $false
+}
+
+function Ensure-OldAblXblImages {
+    param($Preset)
+    $ablPath = $Preset.AblPath
+    $xblPath = $Preset.XblPath
+    $cacheDir = Join-Path (Join-Path $DownloadDir "old_abl_xbl") $Preset.Codename
+
+    if ([string]::IsNullOrEmpty($ablPath) -and ($null -ne $Preset.Catalog)) {
+        $targetAbl = Join-Path $cacheDir "abl_old_$($Preset.Codename).img"
+        if (-not (Extract-XiaomiOldAblXblPart -Codename $Preset.Codename -PartName "abl" -CatalogEntry $Preset.Catalog -PartSpec $Preset.Catalog.Abl -OutFile $targetAbl)) {
+            throw "从小米官方 CDN 流式提取 $($Preset.Codename) 旧版 abl ($($Preset.Catalog.Version)) 失败！请检查网络，或手动将 abl_old_$($Preset.Codename).img 放入 old_abl_xbl\$($Preset.Codename)\ 目录后重试（尚未重启或修改手机）。"
+        }
+        $ablPath = $targetAbl
+    }
+
+    if ([string]::IsNullOrEmpty($xblPath) -and ($null -ne $Preset.Catalog)) {
+        $targetXbl = Join-Path $cacheDir "xbl_old_$($Preset.Codename).img"
+        if (-not (Extract-XiaomiOldAblXblPart -Codename $Preset.Codename -PartName "xbl" -CatalogEntry $Preset.Catalog -PartSpec $Preset.Catalog.Xbl -OutFile $targetXbl)) {
+            throw "从小米官方 CDN 流式提取 $($Preset.Codename) 旧版 xbl ($($Preset.Catalog.Version)) 失败！请检查网络，或手动将 xbl_old_$($Preset.Codename).img 放入 old_abl_xbl\$($Preset.Codename)\ 目录后重试（尚未重启或修改手机）。"
+        }
+        $xblPath = $targetXbl
+    }
+
+    if ($ablPath) { Assert-ElfMagicFile -FilePath $ablPath }
+    if ($xblPath) { Assert-ElfMagicFile -FilePath $xblPath }
+    return [PSCustomObject]@{ AblPath = $ablPath; XblPath = $xblPath }
+}
+
+function Assert-ElfMagicFile {
+    param([string]$FilePath)
+    if (-not (Test-Path -LiteralPath $FilePath)) {
+        throw "文件不存在: $FilePath"
+    }
+    $fs = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $hdr = New-Object byte[] 4
+        $n = $fs.Read($hdr, 0, 4)
+        if ($n -lt 4 -or -not ($hdr[0] -eq 0x7F -and $hdr[1] -eq 0x45 -and $hdr[2] -eq 0x4C -and $hdr[3] -eq 0x46)) {
+            throw "$FilePath 缺少 ELF 魔数 (\x7fELF)，拒绝刷入以防变砖！"
+        }
+    } finally {
+        $fs.Close()
+    }
+}
+
+function Wait-ForFastbootDevice {
+    param(
+        [string]$PreferredSerial = "",
+        [int]$TimeoutSec = 90
+    )
+    Write-Info "正在等待设备进入 Fastboot 模式（超时 ${TimeoutSec} 秒）..."
+    Start-Sleep -Seconds 2
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $fbRes = Invoke-Fastboot -DevSerial "" -ArgsList @("devices") -NoCheck -TimeoutMs 15000
+        $fbOnline = @()
+        foreach ($line in ($fbRes.StdOut -split "`r?`n")) {
+            $t = $line.Trim()
+            if (-not $t) { continue }
+            $parts = $t -split "\s+"
+            if ($parts.Length -ge 2) { $fbOnline += $parts[0] }
+        }
+        if ($fbOnline.Count -gt 0) {
+            if (-not [string]::IsNullOrEmpty($PreferredSerial) -and ($fbOnline -contains $PreferredSerial)) {
+                Write-Ok "已检测到 Fastboot 设备: $PreferredSerial"
+                return $PreferredSerial
+            }
+            if ($fbOnline.Count -eq 1) {
+                Write-Ok "已检测到 Fastboot 设备: $($fbOnline[0])"
+                return $fbOnline[0]
+            }
+            if (-not [string]::IsNullOrEmpty($Serial) -and ($fbOnline -contains $Serial)) {
+                Write-Ok "已检测到 Fastboot 设备: $Serial"
+                return $Serial
+            }
+        }
+        Start-Sleep -Milliseconds 1500
+    }
+    throw "等待设备进入 Fastboot 模式超时（${TimeoutSec} 秒）。请确认数据线连接稳定、Fastboot 驱动正常，或手动长按音量下进入 Fastboot 后重试。"
+}
+
+function Wait-ForAdbDevice {
+    param(
+        [string]$PreferredSerial = "",
+        [int]$TimeoutSec = 180
+    )
+    Write-Info "正在等待设备重启回到系统并重新连接 ADB（超时 ${TimeoutSec} 秒，如弹出 USB 调试授权请在手机点击允许）..."
+    Start-Sleep -Seconds 5
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $foundSerial = $null
+    while ((Get-Date) -lt $deadline) {
+        $adbRes = Invoke-Adb -DevSerial "" -ArgsList @("devices") -NoCheck -TimeoutMs 15000
+        $adbOnline = @()
+        foreach ($line in ($adbRes.StdOut -split "`r?`n")) {
+            $t = $line.Trim()
+            if (-not $t -or $t.StartsWith("List of") -or $t.StartsWith("*")) { continue }
+            $parts = $t -split "\s+"
+            if ($parts.Length -ge 2 -and $parts[1] -eq "device") {
+                $adbOnline += $parts[0]
+            }
+        }
+        if ($adbOnline.Count -gt 0) {
+            if (-not [string]::IsNullOrEmpty($PreferredSerial) -and ($adbOnline -contains $PreferredSerial)) {
+                $foundSerial = $PreferredSerial
+                break
+            }
+            if ($adbOnline.Count -eq 1) {
+                $foundSerial = $adbOnline[0]
+                break
+            }
+            if (-not [string]::IsNullOrEmpty($Serial) -and ($adbOnline -contains $Serial)) {
+                $foundSerial = $Serial
+                break
+            }
+        }
+        Start-Sleep -Seconds 2
+    }
+    if (-not $foundSerial) {
+        throw "等待设备重启并恢复 ADB 连接超时（${TimeoutSec} 秒）。若手机已开机，请检查 USB 调试与连接后重新运行本脚本。"
+    }
+    Write-Ok "设备已重新连接 ADB: $foundSerial，正在等待系统启动完成..."
+    $bootDeadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $bootDeadline) {
+        $bc = (Invoke-AdbShell -DevSerial $foundSerial -ShellCmd "getprop sys.boot_completed" -UseSu $false -NoCheck -TimeoutMs 10000).StdOut.Trim()
+        if ($bc -eq "1") {
+            Write-Ok "系统已就绪，继续下一步操作！"
+            return $foundSerial
+        }
+        Start-Sleep -Seconds 2
+    }
+    Write-Warn "sys.boot_completed 等待超时，将继续尝试下一步操作。"
+    return $foundSerial
+}
+
+function Invoke-OptionalOldAblXblFastbootFlash {
+    param($Connection, $TargetDevice)
+
+    $preset = Find-PresetOldAblXblFiles -DeviceSpec $TargetDevice.Spec
+    if (-not $preset.HasAny) {
+        Write-Info "未检测到该机型 ($($preset.Codename)) 对应的旧 abl/xbl 来源，已跳过此步骤。"
+        return [PSCustomObject]@{ Flashed = $false; Connection = $Connection }
+    }
+
+    Write-Host ""
+    Write-Host "----------------------- 【旧版 ABL / XBL 准备与检测】 -----------------------" -ForegroundColor Cyan
+    Write-Host "  机型代号 : $($preset.Codename) ($($TargetDevice.Spec))" -ForegroundColor White
+    if ($preset.AblPath) {
+        $ablSz = (Get-Item -LiteralPath $preset.AblPath).Length
+        Write-Host "  旧 abl   : 本地覆盖 $(Split-Path -Leaf $preset.AblPath) ($ablSz B)" -ForegroundColor Gray
+    } elseif ($null -ne $preset.Catalog) {
+        Write-Host ("  旧 abl   : 小米官方 CDN 流式提取 ($($preset.Catalog.Version)，仅拉取 {0:F1} KiB，SHA-256=$($preset.Catalog.Abl.Sha256.Substring(0,12))...)" -f ($preset.Catalog.Abl.Length / 1KB)) -ForegroundColor Gray
+    }
+    if ($preset.XblPath) {
+        $xblSz = (Get-Item -LiteralPath $preset.XblPath).Length
+        Write-Host "  旧 xbl   : 本地覆盖 $(Split-Path -Leaf $preset.XblPath) ($xblSz B)" -ForegroundColor Gray
+    } elseif ($null -ne $preset.Catalog) {
+        Write-Host ("  旧 xbl   : 小米官方 CDN 流式提取 ($($preset.Catalog.Version)，仅拉取 {0:F1} KiB，SHA-256=$($preset.Catalog.Xbl.Sha256.Substring(0,12))...)" -f ($preset.Catalog.Xbl.Length / 1KB)) -ForegroundColor Gray
+    }
+    Write-Host "--------------------------------------------------------------------------" -ForegroundColor Cyan
+
+    $doFlash = $false
+    while ($true) {
+        $ans = (Read-Host "是否通过Fastboot刷入对应设备的旧abl和旧xbl(2026年2月补丁后必须刷入)(Y/N)").Trim()
+        if ($ans.Equals("y", [StringComparison]::OrdinalIgnoreCase)) {
+            $doFlash = $true
+            break
+        } elseif ($ans.Equals("n", [StringComparison]::OrdinalIgnoreCase)) {
+            $doFlash = $false
+            break
+        } else {
+            Write-Warn "输入无效，请重新输入（请输入 Y 或 N）！"
+        }
+    }
+
+    if (-not $doFlash) {
+        Write-Info "已选择跳过刷入旧 abl 和旧 xbl，继续下一步。"
+        return [PSCustomObject]@{ Flashed = $false; Connection = $Connection }
+    }
+
+    # 重启或写盘前先完成旧 abl 与旧 xbl 的流式提取 / 缓存校验 / ELF 魔数强校验
+    $resolved = Ensure-OldAblXblImages -Preset $preset
+    $ablImgPath = $resolved.AblPath
+    $xblImgPath = $resolved.XblPath
+    Write-Ok "对应设备的旧 abl 与旧 xbl 均已就绪并通过 SHA-256 与 ELF 魔数校验！"
+
+    if ($DryRun) {
+        Write-Ok "[DryRun 模拟演练模式] 已完成旧 abl/xbl 提取与校验；演练模式不实际重启或执行 fastboot flash，继续下一步。"
+        return [PSCustomObject]@{ Flashed = $false; Connection = $Connection }
+    }
+
+    $startedInAdb = ($Connection.Mode -eq "adb")
+    $fbSerial = $Connection.Serial
+    if ($startedInAdb) {
+        Write-Info "设备当前处于系统界面 (ADB 模式)，正在自动重启至 Fastboot 模式..."
+        Invoke-Adb -DevSerial $Connection.Serial -ArgsList @("reboot", "bootloader") -NoCheck | Out-Null
+        $fbSerial = Wait-ForFastbootDevice -PreferredSerial $Connection.Serial -TimeoutSec 90
+    } else {
+        Write-Info "设备当前已处于 Fastboot 模式，直接开始刷入对应设备的旧 abl 和旧 xbl..."
+    }
+
+    # 若误入 userspace fastbootd，自动切回底层 Bootloader Fastboot
+    $isUserspace = Get-FastbootVar -DevSerial $fbSerial -VarName "is-userspace"
+    if ($isUserspace.Equals("yes", [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Warn "检测到当前处于 fastbootd，正在自动重启至底层 Bootloader Fastboot..."
+        Invoke-Fastboot -DevSerial $fbSerial -ArgsList @("reboot", "bootloader") | Out-Null
+        $fbSerial = Wait-ForFastbootDevice -PreferredSerial $fbSerial -TimeoutSec 60
+    }
+
+    $unlocked = Get-FastbootVar -DevSerial $fbSerial -VarName "unlocked"
+    if ($unlocked.Equals("no", [StringComparison]::OrdinalIgnoreCase)) {
+        throw "当前设备 Bootloader 未解锁 (unlocked=no)，无法通过 Fastboot 刷入旧 abl/xbl！未写入任何分区。"
+    }
+
+    $pablDev = Get-FastbootVar -DevSerial $fbSerial -VarName "pabl-fb-device"
+    if (-not [string]::IsNullOrWhiteSpace($pablDev)) {
+        Write-Warn "检测到设备正处于 PABL-FB Fastboot（默认锁定关键分区 abl/xbl），将尝试刷入；若报错被拒请先授权 unlock_critical 或切回原厂 Fastboot。"
+    }
+
+    $slot = ((Get-FastbootVar -DevSerial $fbSerial -VarName "current-slot") -replace "^_", "").ToLowerInvariant()
+    if ($slot -ne "a" -and $slot -ne "b") { $slot = "a" }
+    $otherSlot = if ($slot -eq "a") { "b" } else { "a" }
+    Write-Info "当前 Fastboot 活动槽位: _$slot（将优先刷入活动槽位 _$slot，并同步刷入备用槽位 _$otherSlot）"
+
+    $script:DeviceModified = $true
+    if ($ablImgPath) {
+        Write-Info "正在通过 Fastboot 刷入 abl_$slot <- $(Split-Path -Leaf $ablImgPath) ..."
+        Invoke-Fastboot -DevSerial $fbSerial -ArgsList @("flash", "abl_$slot", $ablImgPath) | Out-Null
+        Write-Ok "abl_$slot 刷入成功！"
+        try {
+            Invoke-Fastboot -DevSerial $fbSerial -ArgsList @("flash", "abl_$otherSlot", $ablImgPath) | Out-Null
+            Write-Ok "abl_$otherSlot 同步刷入成功！"
+        } catch {
+            Write-Warn "备用槽位 abl_$otherSlot 刷入跳过/警告（活动槽位已成功）: $($_.Exception.Message)"
+        }
+    }
+
+    if ($xblImgPath) {
+        Write-Info "正在通过 Fastboot 刷入 xbl_$slot <- $(Split-Path -Leaf $xblImgPath) ..."
+        Invoke-Fastboot -DevSerial $fbSerial -ArgsList @("flash", "xbl_$slot", $xblImgPath) | Out-Null
+        Write-Ok "xbl_$slot 刷入成功！"
+        try {
+            Invoke-Fastboot -DevSerial $fbSerial -ArgsList @("flash", "xbl_$otherSlot", $xblImgPath) | Out-Null
+            Write-Ok "xbl_$otherSlot 同步刷入成功！"
+        } catch {
+            Write-Warn "备用槽位 xbl_$otherSlot 刷入跳过/警告（活动槽位已成功）: $($_.Exception.Message)"
+        }
+    }
+
+    Write-Ok "对应设备的旧 abl 和旧 xbl 通过 Fastboot 刷入完成！"
+
+    if ($startedInAdb) {
+        Write-Info "正在重启设备回到系统以继续后续 ADB 自动化伪回锁流程..."
+        Invoke-Fastboot -DevSerial $fbSerial -ArgsList @("reboot") | Out-Null
+        $newAdbSerial = Wait-ForAdbDevice -PreferredSerial $Connection.Serial -TimeoutSec 180
+        return [PSCustomObject]@{ Flashed = $true; Connection = [PSCustomObject]@{ Mode = "adb"; Serial = $newAdbSerial } }
+    } else {
+        Write-Info "正在重启至 Fastboot 以加载刚刷入的旧 abl/xbl，随后继续下一步..."
+        Invoke-Fastboot -DevSerial $fbSerial -ArgsList @("reboot", "bootloader") | Out-Null
+        $newFbSerial = Wait-ForFastbootDevice -PreferredSerial $fbSerial -TimeoutSec 60
+        return [PSCustomObject]@{ Flashed = $true; Connection = [PSCustomObject]@{ Mode = "fastboot"; Serial = $newFbSerial } }
+    }
+}
+
 # ==============================================================================
 # 12. 主入口流程
 # ==============================================================================
 try {
+    if (-not [string]::IsNullOrWhiteSpace($LocalPablImg)) {
+        $LocalPablImg = $LocalPablImg.Trim('"', "'", ' ')
+        if (-not (Test-Path -LiteralPath $LocalPablImg)) {
+            throw "参数 -LocalPablImg 指定的本地镜像不存在: $LocalPablImg"
+        }
+    }
+
     $mInfo = Fetch-OfficialManifest
     $manifest = $mInfo.Manifest
-    $supportedList = Get-SupportedNoAvbDevices -Manifest $manifest
+    $nInfo = Fetch-NightlyManifest -Manifest $manifest
+    $nightlyData = $nInfo.Data
+    $manifestSourceDisplay = if (-not [string]::IsNullOrWhiteSpace($nInfo.Label)) { "$($nInfo.Label) 优先 + $($mInfo.Source)" } else { $mInfo.Source }
+    $supportedList = Get-SupportedNoAvbDevices -Manifest $manifest -NightlyData $nightlyData
+    $pendingList = Get-PendingNoAvbDevices -Manifest $manifest -NightlyData $nightlyData
 
-    Show-BannerAndDevices -Manifest $manifest -ManifestSource $mInfo.Source -SupportedList $supportedList
+    Show-BannerAndDevices -Manifest $manifest -ManifestSource $manifestSourceDisplay -SupportedList $supportedList -PendingList $pendingList
 
     if (-not (Ensure-PlatformTools)) {
         throw "ADB / Fastboot 工具未就绪。"
@@ -3838,15 +5661,21 @@ try {
         Write-Host "【功能菜单】" -ForegroundColor Cyan
         Write-Host "  [1] 自动识别机型并一键执行伪回锁（默认推荐）"
         Write-Host "  [2] 一键无损还原原厂（撤回伪回锁）"
-        Write-Host "  [3] 单独刷入兼容 NO_AVB 的 ABL / XBL（如 K90 Ultra 3.0.302.0）"
+        Write-Host "  [3] 单独刷入兼容 NO_AVB 的 ABL / XBL（如 K90 Ultra 3.0.302.0 / 澎湃 4 旧版 ABL）"
         $sel = Read-Host "请选择 [1-3]"
         if ($sel.Trim() -eq "2") { Invoke-RestoreStockMenu -Mode $conn.Mode -DevSerial $conn.Serial; Read-Host "按回车键退出"; exit 0 }
         if ($sel.Trim() -eq "3") { Invoke-FlashCustomAblXbl -DevSerial $conn.Serial; Read-Host "按回车键退出"; exit 0 }
     }
 
-    # 默认直接全自动识别机型 -> 校验支持性 -> 自动执行对应设备的伪回锁！
+    # 默认直接全自动识别机型 -> 校验支持性 -> 询问是否刷入预置旧 abl/xbl -> 自动执行对应设备的伪回锁！
     $identity = Read-DeviceIdentity -Mode $conn.Mode -DevSerial $conn.Serial
-    $targetDev = Resolve-TargetDeviceWithGuard -Identity $identity -SupportedList $supportedList -Manifest $manifest
+    $targetDev = Resolve-TargetDeviceWithGuard -Identity $identity -SupportedList $supportedList -Manifest $manifest -PendingList $pendingList
+
+    $oldAblRes = Invoke-OptionalOldAblXblFastbootFlash -Connection $conn -TargetDevice $targetDev
+    if ($oldAblRes.Flashed) {
+        $conn = $oldAblRes.Connection
+        $identity = Read-DeviceIdentity -Mode $conn.Mode -DevSerial $conn.Serial
+    }
 
     if ($conn.Mode -eq "adb") {
         Invoke-AdbAutoRelock -Identity $identity -TargetDevice $targetDev -Manifest $manifest

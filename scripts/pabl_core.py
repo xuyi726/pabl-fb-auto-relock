@@ -21,8 +21,11 @@ import gzip
 import hashlib
 import io
 import json
+import lzma
+import re
 import struct
 import sys
+import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,8 +76,147 @@ DEVICE_DISPLAY_NAMES = {
     "sm8750/xiaomi-haotian": "Xiaomi 15 Pro (haotian / O2)",
     "sm8750/xiaomi-dada": "Xiaomi 15 (dada / O3)",
     "sm8750/xiaomi-warsaw": "Redmi K90 Ultra (warsaw / M332BF) [非K100! 须3.0.302.0 ABL/XBL]",
+    "sm8750/xiaomi-xuanyuan": "Xiaomi 15 Ultra (xuanyuan / O1)",
+    "sm8750/xiaomi-piano": "Xiaomi Pad 8 Pro (piano / P81)",
     "sm8750/xiaomi-annibale": "Redmi K90 / POCO F8 Pro (annibale / P11)",
+    "sm8750/xiaomi-bixi": "Xiaomi MIX Flip 2 (bixi / O8) [折叠屏须展开内屏, 须OS3.0.6.0 ABL]",
+    "sm8735/xiaomi-onyx": "Redmi Turbo 4 Pro (onyx / 25053RT47C) [SM8735, 须OS3.0.11.0 ABL]",
+    "sm8750/xiaomi-miro": "Redmi K80 Pro / POCO F7 Ultra (miro / 24122RKC7C) 收编自coolapk@陈情安",
     "sm8475/xiaomi-mayfly": "Xiaomi 12S (mayfly / L3S) [不支持NO_AVB伪回锁]",
+}
+
+NIGHTLY_BASE_URL = "https://github.com/WASDDestroy/post-abl-fastboot/releases/download/nightly"
+
+FALLBACK_NIGHTLY_SUMS = """\
+b06e2e7408a2633c16734ac2ac77df3ed998c3b8997179c0d3220ba99fcc797d  PABL-FB_ANNIBALE_20261231.img
+62949d9a5f5b8f6d7145716cc617a56d828a3d1bc32c7dce0bb427060013f3dc  PABL-FB_BIXI_20261231.img
+2272240483a2f8497c63e5f47882d990befa43cfaccd42af776e647fbb7362bb  PABL-FB_DADA_20261231.img
+25ece166a496db336023fd56623e9a7f3a4c81a666fdf63c14f3a0b84ed4ece4  PABL-FB_HAOTIAN_20261231.img
+78085473373e6b34c9abb235052b5da226a8e3ee2c4a998a3df47d26dca4f0ba  PABL-FB_ONYX_20261231.img
+541f2ca3eb8e208845a26657872a1ea3d4fd6b1dbaee8e12efa7da6e20e9e9d8  PABL-FB_PIANO_20261231.img
+8e95bef87902f8de38cb6efc6678abc73e1537b84c73980a1e4866148cee45c1  PABL-FB_TB522_20261231.img
+5b08538bc9a2c1d75f915524e91812db63aeda5fc0611094c836f8474d1f1c0c  PABL-FB_WARSAW_20261231.img
+fffb2ae66f987f22ef2d2e590ef3109991ed2b32e05385b3f3b7830132fb944c  PABL-FB_XUANYUAN_20261231.img
+2898d3ff13da9a6dbfb5d82969daa39221d21deff93eff6ad3cb1758daafcd6b  pabl_ota_bridge.zip
+"""
+
+NIGHTLY_DEVICES = [
+    {
+        "spec": "sm8750/xiaomi-xuanyuan",
+        "productTag": "XUANYUAN",
+        "display": DEVICE_DISPLAY_NAMES["sm8750/xiaomi-xuanyuan"],
+        "aliases": ["xuanyuan", "25010PN30C", "25010PN30G", "25019PNF3C", "Xiaomi 15 Ultra", "xiaomi-xuanyuan"],
+        "note": "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #10)",
+    },
+    {
+        "spec": "sm8750/xiaomi-piano",
+        "productTag": "PIANO",
+        "display": DEVICE_DISPLAY_NAMES["sm8750/xiaomi-piano"],
+        "aliases": ["piano", "25091RP04C", "25091RP04G", "Xiaomi Pad 8 Pro", "xiaomi-piano"],
+        "note": "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #11)",
+    },
+    {
+        "spec": "sm8750/xiaomi-annibale",
+        "productTag": "ANNIBALE",
+        "display": DEVICE_DISPLAY_NAMES["sm8750/xiaomi-annibale"],
+        "aliases": ["annibale", "2510DRK44C", "2510DPC44G", "Redmi K90", "POCO F8 Pro", "xiaomi-annibale"],
+        "note": "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #7)",
+    },
+    {
+        "spec": "sm8750/xiaomi-bixi",
+        "productTag": "BIXI",
+        "display": DEVICE_DISPLAY_NAMES["sm8750/xiaomi-bixi"],
+        "aliases": ["bixi", "2505APX7BC", "2505APX7BG", "Xiaomi MIX Flip 2", "MIX Flip 2", "xiaomi-bixi"],
+        "note": "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #15)",
+    },
+    {
+        "spec": "sm8735/xiaomi-onyx",
+        "productTag": "ONYX",
+        "display": DEVICE_DISPLAY_NAMES["sm8735/xiaomi-onyx"],
+        "aliases": ["onyx", "25053RT47C", "Redmi Turbo 4 Pro", "xiaomi-onyx"],
+        "note": "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #9)",
+    },
+]
+
+COMMUNITY_SUPPORTED_DEVICES = [
+    {
+        "spec": "sm8750/xiaomi-miro",
+        "version": "k80pro-finished-packages",
+        "imgUrl": "https://github.com/zhangtielei1-alt/redmi-k80-pro-pabl-fb/releases/download/k80pro-finished-packages/K80Pro-PABL-FB-complete.zip",
+        "imgFileName": "uefi_miro_nosb_v4.img",
+        "extractZipEntry": "uefi_miro_nosb_v4.img",
+        "rangeStart": 19453369,
+        "rangeEnd": 22154618,
+        "sha256": "9569033598f1119514e83ee75a0efd20b1ea11bfa434e56aaa2f2d6f0b4243e7",
+        "display": DEVICE_DISPLAY_NAMES["sm8750/xiaomi-miro"],
+        "aliases": ["miro", "24122RKC7C", "24122RKC7G", "Redmi K80 Pro", "POCO F7 Ultra", "xiaomi-miro"],
+        "note": "收编自coolapk@陈情安 (参考仓库: https://github.com/zhangtielei1-alt/redmi-k80-pro-pabl-fb)",
+    },
+]
+
+PENDING_DEVICES: list[dict[str, Any]] = []
+
+XIAOMI_CDN_HOSTS = [
+    "https://cdnorg.d.miui.com",
+    "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com",
+    "https://bn.d.miui.com",
+]
+
+XIAOMI_OLD_ABL_XBL_CATALOG: dict[str, dict[str, Any]] = {
+    "annibale": {
+        "version": "OS3.0.24.0.WPKCNXM",
+        "relPath": "OS3.0.24.0.WPKCNXM/annibale-ota_full-OS3.0.24.0.WPKCNXM-user-16.0-f967acd36f.zip",
+        "abl": {"offset": 330142, "length": 317536, "size": 335872, "sha256": "3f5e7feeebc0350ee811483823f54c3281c8825f8de111396e39e1b84c5d64cd"},
+        "xbl": {"offset": 8954083052, "length": 407404, "size": 1191936, "sha256": "1991f16baf3360d76cb8d1ff9d8877c63a4ec71bd222c7262ec1fcc307793890"},
+    },
+    "bixi": {
+        "version": "OS3.0.6.0.WOHCNXM",
+        "relPath": "OS3.0.6.0.WOHCNXM/bixi-ota_full-OS3.0.6.0.WOHCNXM-user-16.0-cc0a2a5040.zip",
+        "abl": {"offset": 339289, "length": 317516, "size": 335872, "sha256": "711de955b0444b5a8d4b220f0eb1b4b25712f4c9ea81f39a66949d0ee91e99ec"},
+        "xbl": {"offset": 9376373747, "length": 407416, "size": 1191936, "sha256": "955f262a5bb9a3d310c58fa07886a232a1f96ba7eaf8c8f3cb9939b4690bf303"},
+    },
+    "dada": {
+        "version": "OS3.0.7.0.WOCCNXM",
+        "relPath": "OS3.0.7.0.WOCCNXM/dada-ota_full-OS3.0.7.0.WOCCNXM-user-16.0-232acd7942.zip",
+        "abl": {"offset": 307730, "length": 280392, "size": 335872, "sha256": "c010f4371566ff0e38dd947f088765aec9cdef59c4631c31aa0a191fbc0f1e0c"},
+        "xbl": {"offset": 8266933234, "length": 407424, "size": 1191936, "sha256": "acf1942c424021471dae6183ba2b1f2391591e9d3dffe52d9effe09c4b22fcec"},
+    },
+    "haotian": {
+        "version": "OS3.0.7.0.WOBCNXM",
+        "relPath": "OS3.0.7.0.WOBCNXM/haotian-ota_full-OS3.0.7.0.WOBCNXM-user-16.0-c2c3a12a50.zip",
+        "abl": {"offset": 313932, "length": 279900, "size": 335872, "sha256": "edefaa5c739a0e6d726deb2891a4135fdcefa16ef937a3afd76bb2a48f11c659"},
+        "xbl": {"offset": 8437560212, "length": 407276, "size": 1191936, "sha256": "2816b1210f1a700c0370ca40a076a226438dde144695140a0182bc4fe807e26a"},
+    },
+    "miro": {
+        "version": "OS3.0.5.0.WOMCNXM",
+        "relPath": "OS3.0.5.0.WOMCNXM/miro-ota_full-OS3.0.5.0.WOMCNXM-user-16.0-b312829048.zip",
+        "abl": {"offset": 319733, "length": 280484, "size": 335872, "sha256": "b7faa6690ff7aa91ba6571dd7dbaac05ec3ecb9af2de2c1fc70b5a5249891ecf"},
+        "xbl": {"offset": 8766857365, "length": 407356, "size": 1191936, "sha256": "b468edada6dec356c655f3f07a2e382a6c13f173522e045235a63efd98a65a76"},
+    },
+    "onyx": {
+        "version": "OS3.0.11.0.WOLCNXM",
+        "relPath": "OS3.0.11.0.WOLCNXM/onyx-ota_full-OS3.0.11.0.WOLCNXM-user-16.0-2ceab380eb.zip",
+        "abl": {"offset": 303250, "length": 317320, "size": 335872, "sha256": "1cbacc5d6cbc22e55d6ec5201e5ac96d18e6cbb93348bb2ff3ff7b656703ac71"},
+        "xbl": {"offset": 8259333801, "length": 403456, "size": 1171456, "sha256": "e4e43370372e1f27e006bdbb07950bbe5be3f633fe0758f96ac922b4f1fa57f9"},
+    },
+    "piano": {
+        "version": "OS3.0.11.0.WPYCNXM",
+        "relPath": "OS3.0.11.0.WPYCNXM/piano-ota_full-OS3.0.11.0.WPYCNXM-user-16.0-1491cbf14d.zip",
+        "abl": {"offset": 344028, "length": 317388, "size": 335872, "sha256": "01b973c13113b678bc04fb1c122e742fbfc41ba94939bb3bda248d661e4538cb"},
+        "xbl": {"offset": 9713482161, "length": 407388, "size": 1191936, "sha256": "886be892e0b91c35ea237a32530582a9b6025645dd8333b18bab3ca35c56fb92"},
+    },
+    "warsaw": {
+        "version": "OS3.0.302.0.WHPCNXM",
+        "relPath": "OS3.0.302.0.WHPCNXM/warsaw-ota_full-OS3.0.302.0.WHPCNXM-user-16.0-26c32b87c7.zip",
+        "abl": {"offset": 320276, "length": 317224, "size": 335872, "sha256": "09a8f5a100d7bd678f0802f0df4b01e2e72c91460f9d6074ce89b951bddb8603"},
+        "xbl": {"offset": 8573467690, "length": 407364, "size": 1191936, "sha256": "75274584660908c5fa7a24ff49736b01f30e70c5c238a25e5c2f0303acbc8b2d"},
+    },
+    "xuanyuan": {
+        "version": "OS3.0.8.0.WOACNXM",
+        "relPath": "OS3.0.8.0.WOACNXM/xuanyuan-ota_full-OS3.0.8.0.WOACNXM-user-16.0-b4da4f88c6.zip",
+        "abl": {"offset": 353949, "length": 317148, "size": 335872, "sha256": "0db309b97372249211a657749395f0b4eac9103a76d978bf508dcc2a05eaf092"},
+        "xbl": {"offset": 9793383769, "length": 407340, "size": 1191936, "sha256": "3d83a9fd6425ed0d495ce6c542b60ea87a5808cf9528250bcac1a578f082b416"},
+    },
 }
 
 
@@ -1033,6 +1175,19 @@ def cmd_parse_gpt_header(args: argparse.Namespace) -> int:
     return 0
 
 
+RECOVERABLE_NOAVB_INPUT_ERRORS = {
+    "xbmeta_a 不可使用 VBMETA_ACTIVE_TYPE_GUID。",
+    "活动槽为 a，但 vbmeta_b 未设为 INACTIVE_TYPE_GUID。",
+    "活动槽为 b，但 vbmeta_b 为 INACTIVE_TYPE_GUID。",
+}
+
+
+def filter_hard_input_errors(vr: dict[str, Any]) -> list[str]:
+    if vr.get("layout") != "noavb-rename":
+        return list(vr.get("errors", []))
+    return [e for e in vr.get("errors", []) if e not in RECOVERABLE_NOAVB_INPUT_ERRORS]
+
+
 def cmd_process_live_gpt(args: argparse.Namespace) -> int:
     try:
         raw_main = Path(args.main).read_bytes()
@@ -1041,8 +1196,10 @@ def cmd_process_live_gpt(args: argparse.Namespace) -> int:
         bak_gpt = parse_gpt_bytes(raw_bak)
         vm = verify_gpt(main_gpt)
         vb = verify_gpt(bak_gpt)
-        if not vm["ok"] or not vb["ok"]:
-            errs = list(vm["errors"]) + [f"backup: {e}" for e in vb["errors"]]
+        hard_main = filter_hard_input_errors(vm)
+        hard_bak = filter_hard_input_errors(vb)
+        if hard_main or hard_bak:
+            errs = list(hard_main) + [f"backup: {e}" for e in hard_bak]
             print(json.dumps({"ok": False, "error": "真机当前 LUN4 GPT 自检未通过: " + "; ".join(errs)}))
             return 0
         if main_gpt.pack_entries() != bak_gpt.pack_entries():
@@ -1069,7 +1226,8 @@ def cmd_process_live_gpt(args: argparse.Namespace) -> int:
 
         work = main_gpt.clone()
         if args.mode == "noavb-rename":
-            renamed = [] if vm["layout"] == "noavb-rename" else apply_noavb_rename(work)
+            # 即使已是 noavb-rename 也执行一次幂等归一化，自动修复系统切槽后残留的 vbmeta_b / xbmeta_a TypeGUID 错位
+            renamed = apply_noavb_rename(work)
             expect_layout = "noavb-rename"
         elif args.mode == "restore":
             renamed = [] if vm["layout"] == "stock" else apply_noavb_restore(work)
@@ -1099,6 +1257,10 @@ def cmd_process_live_gpt(args: argparse.Namespace) -> int:
         bak_out_path.write_bytes(out_bak_bytes)
         fb_out_path.write_bytes(build_fastboot_both_bytes(check_main))
 
+        changed = out_main_bytes != raw_main
+        if not renamed and changed:
+            renamed = [f"fix-vbmeta_b-typeguid(slot_{act_slot})"]
+
         print(json.dumps({
             "ok": True,
             "live_layout": vm["layout"],
@@ -1107,7 +1269,7 @@ def cmd_process_live_gpt(args: argparse.Namespace) -> int:
             "active_slot_source": vm["active_slot_source"],
             "sector_size": main_gpt.sector_size,
             "part_count": vm["part_count"],
-            "changed": out_main_bytes != raw_main,
+            "changed": changed,
             "renamed_summary": ", ".join(renamed) if renamed else "none",
             "backup_part_entry_lba": out_bak_gpt.part_entry_lba,
             "backup_header_lba": out_bak_gpt.current_lba,
@@ -1180,8 +1342,9 @@ def cmd_patch_fastboot_gpt(args: argparse.Namespace) -> int:
         raw_main = Path(args.main).read_bytes()
         main_gpt = parse_gpt_bytes(raw_main)
         vm = verify_gpt(main_gpt)
-        if not vm["ok"]:
-            print(json.dumps({"ok": False, "error": "输入 gpt_main4 自检失败: " + "; ".join(vm["errors"])}))
+        hard_main = filter_hard_input_errors(vm)
+        if hard_main:
+            print(json.dumps({"ok": False, "error": "输入 gpt_main4 自检失败: " + "; ".join(hard_main)}))
             return 0
         target_slot = args.expect_slot if (args.expect_slot and args.expect_slot != "any") else vm["active_slot"]
         if target_slot not in ("a", "b"):
@@ -1232,53 +1395,392 @@ def cmd_patch_fastboot_gpt(args: argparse.Namespace) -> int:
         return 0
 
 
-def cmd_manifest_devices(args: argparse.Namespace) -> int:
-    data = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
-    devices_out = []
-    for spec in sorted(data.get("devices", {}).keys()):
+def cmd_extract_from_zip(args: argparse.Namespace) -> int:
+    zip_path = Path(args.zip)
+    out_path = Path(args.out)
+    target = args.entry.lower()
+    exp_sha = (args.expected_sha256 or "").strip().lower()
+    try:
+        found_bytes: bytes | None = None
+        matched_name = ""
+
+        def match_entry(name: str) -> bool:
+            low = name.replace("\\", "/").lower()
+            return low == target or low.endswith("/" + target)
+
+        with zipfile.ZipFile(zip_path, "r") as oz:
+            for info in oz.infolist():
+                if not info.is_dir() and match_entry(info.filename):
+                    found_bytes = oz.read(info)
+                    matched_name = info.filename
+                    break
+            if found_bytes is None:
+                for info in oz.infolist():
+                    if info.is_dir() or not info.filename.lower().endswith(".zip"):
+                        continue
+                    with oz.open(info, "r") as inner_f:
+                        inner_buf = io.BytesIO(inner_f.read())
+                    with zipfile.ZipFile(inner_buf, "r") as iz:
+                        for i2 in iz.infolist():
+                            if not i2.is_dir() and match_entry(i2.filename):
+                                found_bytes = iz.read(i2)
+                                matched_name = f"{info.filename} -> {i2.filename}"
+                                break
+                    if found_bytes is not None:
+                        break
+        if found_bytes is None:
+            print(json.dumps({"ok": False, "error": f"压缩包中未找到目标文件 {args.entry}"}, ensure_ascii=False))
+            return 0
+        got_sha = sha256_bytes(found_bytes)
+        if exp_sha and got_sha.lower() != exp_sha:
+            print(json.dumps({"ok": False, "error": f"提取的 {args.entry} SHA-256 不匹配 (got={got_sha[:16]}..., exp={exp_sha[:16]}...)"}, ensure_ascii=False))
+            return 0
+        tmp = out_path.with_suffix(out_path.suffix + ".extracting")
+        tmp.write_bytes(found_bytes)
+        tmp.replace(out_path)
+        print(json.dumps({"ok": True, "sha256": got_sha, "size": len(found_bytes), "matched": matched_name}, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 0
+
+
+def cmd_raw_inflate(args: argparse.Namespace) -> int:
+    src = Path(args.input)
+    out = Path(args.out)
+    exp_sha = (args.expected_sha256 or "").strip().lower()
+    try:
+        dec = zlib.decompress(src.read_bytes(), -15)
+        got_sha = sha256_bytes(dec)
+        if exp_sha and got_sha.lower() != exp_sha:
+            print(json.dumps({"ok": False, "error": f"分片解压后 SHA-256 不匹配 (got={got_sha[:16]}..., exp={exp_sha[:16]}...)"}, ensure_ascii=False))
+            return 0
+        tmp = out.with_suffix(out.suffix + ".inflating")
+        tmp.write_bytes(dec)
+        tmp.replace(out)
+        print(json.dumps({"ok": True, "sha256": got_sha, "size": len(dec)}, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 0
+
+
+def cmd_xz_decompress(args: argparse.Namespace) -> int:
+    src = Path(args.input)
+    out = Path(args.out)
+    exp_sha = (args.expected_sha256 or "").strip().lower()
+    exp_size = int(args.expected_size or 0)
+    try:
+        dec = lzma.decompress(src.read_bytes())
+        got_sha = sha256_bytes(dec)
+        if exp_size > 0 and len(dec) != exp_size:
+            print(json.dumps({"ok": False, "error": f"解压大小不匹配 (got={len(dec)}, exp={exp_size})"}, ensure_ascii=False))
+            return 0
+        if exp_sha and got_sha.lower() != exp_sha:
+            print(json.dumps({"ok": False, "error": f"SHA-256 不匹配 (got={got_sha[:16]}..., exp={exp_sha[:16]}...)"}, ensure_ascii=False))
+            return 0
+        if args.require_elf and dec[:4] != b"\x7fELF":
+            print(json.dumps({"ok": False, "error": "解压后的文件缺少 ELF 魔数 (\\x7fELF)"}, ensure_ascii=False))
+            return 0
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(out.suffix + ".decoding")
+        tmp.write_bytes(dec)
+        tmp.replace(out)
+        print(json.dumps({"ok": True, "sha256": got_sha, "size": len(dec)}, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 0
+
+
+def cmd_old_abl_xbl_spec(args: argparse.Namespace) -> int:
+    codename = args.codename.strip().lower().split("-")[-1]
+    entry = XIAOMI_OLD_ABL_XBL_CATALOG.get(codename)
+    if not entry:
+        print(json.dumps({"found": False, "codename": codename}, ensure_ascii=False))
+        return 0
+    print(json.dumps({
+        "found": True,
+        "codename": codename,
+        "hosts": XIAOMI_CDN_HOSTS,
+        **entry,
+    }, ensure_ascii=False))
+    return 0
+
+
+def parse_nightly_sums_text(text: str) -> dict[str, Any]:
+    images: dict[str, dict[str, str]] = {}
+    ota_sha = ""
+    max_date = ""
+    line_re = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(\S+)\s*$")
+    img_re = re.compile(r"^PABL-FB_([A-Z0-9]+)_(\d{8})\.img$")
+    for raw_line in text.splitlines():
+        m = line_re.match(raw_line)
+        if not m:
+            continue
+        sha = m.group(1).lower()
+        fname = m.group(2)
+        if fname == "pabl_ota_bridge.zip":
+            ota_sha = sha
+            continue
+        im = img_re.match(fname)
+        if im:
+            tag = im.group(1).upper()
+            dt = im.group(2)
+            if tag not in images or dt > images[tag]["date"]:
+                images[tag] = {
+                    "fileName": fname,
+                    "date": dt,
+                    "sha256": sha,
+                    "imgUrl": f"{NIGHTLY_BASE_URL}/{fname}",
+                }
+            if dt > max_date:
+                max_date = dt
+    return {"images": images, "ota_sha256": ota_sha, "date": max_date}
+
+
+def load_nightly_sums(nightly_sums_path: str | None) -> dict[str, Any]:
+    if nightly_sums_path:
+        p = Path(nightly_sums_path)
+        if p.is_file():
+            parsed = parse_nightly_sums_text(p.read_text(encoding="utf-8", errors="ignore"))
+            if parsed["images"]:
+                return parsed
+    return parse_nightly_sums_text(FALLBACK_NIGHTLY_SUMS)
+
+
+def nightly_product_tag(spec: str) -> str:
+    leaf = spec.rsplit("/", 1)[-1]
+    return leaf.rsplit("-", 1)[-1].upper() if leaf else ""
+
+
+def build_device_catalog(data: dict[str, Any], nightly: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    live_devices = data.get("devices", {})
+    n_images = nightly.get("images", {})
+    ota_url = f"{NIGHTLY_BASE_URL}/pabl_ota_bridge.zip" if nightly.get("ota_sha256") else ""
+    ota_sha = nightly.get("ota_sha256", "") if ota_url else ""
+    ota_ver = (f"nightly_{nightly['date']}" if nightly.get("date") else "nightly") if ota_url else ""
+
+    supported_specs: set[str] = set()
+    devices_out: list[dict[str, Any]] = []
+
+    for spec in sorted(live_devices.keys()):
+        supported_specs.add(spec)
         if spec in NON_NOAVB_SPECS:
             continue
-        info = data["devices"][spec]
+        info = live_devices[spec]
+        stable_img_url = info.get("imgUrl", "")
+        stable_img_name = stable_img_url.rsplit("/", 1)[-1] if stable_img_url else ""
+        stable_ver = info.get("version", data.get("version", ""))
+        stable_sha = info.get("sha256", "")
+        disp = DEVICE_DISPLAY_NAMES.get(spec, f"{spec} ({' / '.join(info.get('aliases', []))})")
+        nimg = n_images.get(nightly_product_tag(spec))
+        if nimg:
+            devices_out.append({
+                "spec": spec,
+                "display": disp,
+                "version": f"nightly-{nimg['date']}",
+                "channel": "nightly",
+                "imgUrl": nimg["imgUrl"],
+                "imgFileName": nimg["fileName"],
+                "extractZipEntry": "",
+                "rangeStart": -1,
+                "rangeEnd": -1,
+                "sha256": nimg["sha256"],
+                "fallbackImgUrl": stable_img_url,
+                "fallbackImgFileName": stable_img_name,
+                "fallbackSha256": stable_sha,
+                "fallbackVersion": stable_ver,
+                "otaZipUrl": ota_url,
+                "otaZipSha256": ota_sha,
+                "otaZipVersion": ota_ver,
+                "aliases": info.get("aliases", []),
+                "category": "SUPPORTED",
+                "note": "",
+            })
+        else:
+            devices_out.append({
+                "spec": spec,
+                "display": disp,
+                "version": stable_ver,
+                "channel": "stable",
+                "imgUrl": stable_img_url,
+                "imgFileName": stable_img_name,
+                "extractZipEntry": "",
+                "rangeStart": -1,
+                "rangeEnd": -1,
+                "sha256": stable_sha,
+                "fallbackImgUrl": "",
+                "fallbackImgFileName": "",
+                "fallbackSha256": "",
+                "fallbackVersion": "",
+                "otaZipUrl": ota_url,
+                "otaZipSha256": ota_sha,
+                "otaZipVersion": ota_ver,
+                "aliases": info.get("aliases", []),
+                "category": "SUPPORTED",
+                "note": "",
+            })
+
+    for nd in NIGHTLY_DEVICES:
+        spec = nd["spec"]
+        if spec in supported_specs or spec in NON_NOAVB_SPECS:
+            continue
+        nimg = n_images.get(nd["productTag"].upper())
+        if not nimg:
+            continue
+        supported_specs.add(spec)
         devices_out.append({
             "spec": spec,
-            "display": DEVICE_DISPLAY_NAMES.get(spec, f"{spec} ({' / '.join(info.get('aliases', []))})"),
-            "version": info.get("version", data.get("version", "")),
-            "imgUrl": info.get("imgUrl", ""),
-            "sha256": info.get("sha256", ""),
-            "aliases": info.get("aliases", []),
+            "display": nd["display"],
+            "version": f"nightly-{nimg['date']}",
+            "channel": "nightly",
+            "imgUrl": nimg["imgUrl"],
+            "imgFileName": nimg["fileName"],
+            "extractZipEntry": "",
+            "rangeStart": -1,
+            "rangeEnd": -1,
+            "sha256": nimg["sha256"],
+            "fallbackImgUrl": "",
+            "fallbackImgFileName": "",
+            "fallbackSha256": "",
+            "fallbackVersion": "",
+            "otaZipUrl": ota_url,
+            "otaZipSha256": ota_sha,
+            "otaZipVersion": ota_ver,
+            "aliases": nd["aliases"],
+            "category": "SUPPORTED",
+            "note": nd["note"],
         })
+
+    for cd in COMMUNITY_SUPPORTED_DEVICES:
+        spec = cd["spec"]
+        if spec in supported_specs or spec in NON_NOAVB_SPECS:
+            continue
+        supported_specs.add(spec)
+        nimg = n_images.get(nightly_product_tag(spec))
+        if nimg:
+            devices_out.append({
+                "spec": spec,
+                "display": cd["display"],
+                "version": f"nightly-{nimg['date']}",
+                "channel": "nightly",
+                "imgUrl": nimg["imgUrl"],
+                "imgFileName": nimg["fileName"],
+                "extractZipEntry": "",
+                "rangeStart": -1,
+                "rangeEnd": -1,
+                "sha256": nimg["sha256"],
+                "fallbackImgUrl": "",
+                "fallbackImgFileName": "",
+                "fallbackSha256": "",
+                "fallbackVersion": "",
+                "otaZipUrl": ota_url,
+                "otaZipSha256": ota_sha,
+                "otaZipVersion": ota_ver,
+                "aliases": cd["aliases"],
+                "category": "SUPPORTED",
+                "note": cd["note"],
+            })
+        else:
+            devices_out.append({
+                "spec": spec,
+                "display": cd["display"],
+                "version": cd["version"],
+                "channel": "community",
+                "imgUrl": cd["imgUrl"],
+                "imgFileName": cd["imgFileName"],
+                "extractZipEntry": cd["extractZipEntry"],
+                "rangeStart": cd.get("rangeStart", -1),
+                "rangeEnd": cd.get("rangeEnd", -1),
+                "sha256": cd["sha256"],
+                "fallbackImgUrl": "",
+                "fallbackImgFileName": "",
+                "fallbackSha256": "",
+                "fallbackVersion": "",
+                "otaZipUrl": ota_url,
+                "otaZipSha256": ota_sha,
+                "otaZipVersion": ota_ver,
+                "aliases": cd["aliases"],
+                "category": "SUPPORTED",
+                "note": cd["note"],
+            })
+
+    devices_out.sort(key=lambda d: d["spec"])
+
+    pending_out: list[dict[str, Any]] = []
+    for p in list(NIGHTLY_DEVICES) + list(PENDING_DEVICES):
+        spec = p["spec"]
+        if spec in supported_specs or spec in NON_NOAVB_SPECS:
+            continue
+        pending_out.append({
+            "spec": spec,
+            "display": p["display"],
+            "version": "local-build",
+            "channel": "pending",
+            "imgUrl": "",
+            "imgFileName": "",
+            "extractZipEntry": "",
+            "rangeStart": -1,
+            "rangeEnd": -1,
+            "sha256": "",
+            "fallbackImgUrl": "",
+            "fallbackImgFileName": "",
+            "fallbackSha256": "",
+            "fallbackVersion": "",
+            "otaZipUrl": "",
+            "otaZipSha256": "",
+            "otaZipVersion": "",
+            "aliases": p["aliases"],
+            "category": p.get("category", "PENDING_RELEASE"),
+            "note": p["note"],
+        })
+    return devices_out, pending_out
+
+
+def cmd_manifest_devices(args: argparse.Namespace) -> int:
+    data = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    nightly = load_nightly_sums(getattr(args, "nightly_sums", ""))
+    devices_out, pending_out = build_device_catalog(data, nightly)
     print(json.dumps({
         "version": data.get("version", ""),
         "zipUrl": data.get("zipUrl", ""),
+        "nightly_date": nightly["date"],
         "devices": devices_out,
+        "pending_devices": pending_out,
     }, ensure_ascii=False))
     return 0
 
 
 def cmd_match_device(args: argparse.Namespace) -> int:
     data = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    nightly = load_nightly_sums(getattr(args, "nightly_sums", ""))
+    devices_out, pending_out = build_device_catalog(data, nightly)
     cands = [c.strip() for c in args.candidates if c.strip()]
     mayfly_aliases = {"mayfly", "2206123sc", "l3s", "xiaomi 12s", "xiaomi-mayfly", "sm8475/xiaomi-mayfly"}
     for c in cands:
         if c.lower() in mayfly_aliases:
             print(json.dumps({"status": "NON_NOAVB", "spec": "sm8475/xiaomi-mayfly", "matched": c}, ensure_ascii=False))
             return 0
-    for spec in sorted(data.get("devices", {}).keys()):
-        if spec in NON_NOAVB_SPECS:
-            continue
-        info = data["devices"][spec]
-        tokens = {spec.lower(), spec.split("/")[-1].lower()} | {a.lower() for a in info.get("aliases", [])}
+    for dev in devices_out:
+        spec = dev["spec"]
+        tokens = {spec.lower(), spec.split("/")[-1].lower()} | {a.lower() for a in dev.get("aliases", [])}
         for c in cands:
             if c.lower() in tokens:
-                print(json.dumps({
-                    "status": "SUPPORTED",
-                    "spec": spec,
-                    "display": DEVICE_DISPLAY_NAMES.get(spec, spec),
-                    "version": info.get("version", data.get("version", "")),
-                    "imgUrl": info.get("imgUrl", ""),
-                    "sha256": info.get("sha256", ""),
-                    "matched": c,
-                }, ensure_ascii=False))
+                res = dict(dev)
+                res["status"] = "SUPPORTED"
+                res["matched"] = c
+                print(json.dumps(res, ensure_ascii=False))
+                return 0
+    for p in pending_out:
+        spec = p["spec"]
+        tokens = {spec.lower(), spec.split("/")[-1].lower()} | {a.lower() for a in p.get("aliases", [])}
+        for c in cands:
+            if c.lower() in tokens:
+                res = dict(p)
+                res["status"] = p.get("category", "PENDING_RELEASE")
+                res["matched"] = c
+                print(json.dumps(res, ensure_ascii=False))
                 return 0
     print(json.dumps({"status": "UNSUPPORTED", "spec": "", "matched": ""}, ensure_ascii=False))
     return 0
@@ -1338,12 +1840,39 @@ def main() -> int:
 
     p_man = sub.add_parser("manifest-devices")
     p_man.add_argument("manifest")
+    p_man.add_argument("--nightly-sums", default="")
     p_man.set_defaults(func=cmd_manifest_devices)
 
     p_mat = sub.add_parser("match-device")
     p_mat.add_argument("manifest")
+    p_mat.add_argument("--nightly-sums", default="")
     p_mat.add_argument("candidates", nargs="*")
     p_mat.set_defaults(func=cmd_match_device)
+
+    p_ez = sub.add_parser("extract-from-zip")
+    p_ez.add_argument("--zip", required=True)
+    p_ez.add_argument("--entry", required=True)
+    p_ez.add_argument("--out", required=True)
+    p_ez.add_argument("--expected-sha256", default="")
+    p_ez.set_defaults(func=cmd_extract_from_zip)
+
+    p_ri = sub.add_parser("raw-inflate")
+    p_ri.add_argument("--input", required=True)
+    p_ri.add_argument("--out", required=True)
+    p_ri.add_argument("--expected-sha256", default="")
+    p_ri.set_defaults(func=cmd_raw_inflate)
+
+    p_xz = sub.add_parser("xz-decompress")
+    p_xz.add_argument("--input", required=True)
+    p_xz.add_argument("--out", required=True)
+    p_xz.add_argument("--expected-sha256", default="")
+    p_xz.add_argument("--expected-size", type=int, default=0)
+    p_xz.add_argument("--require-elf", action="store_true")
+    p_xz.set_defaults(func=cmd_xz_decompress)
+
+    p_oa = sub.add_parser("old-abl-xbl-spec")
+    p_oa.add_argument("codename")
+    p_oa.set_defaults(func=cmd_old_abl_xbl_spec)
 
     args = parser.parse_args()
     return args.func(args)
