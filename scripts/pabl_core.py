@@ -11,6 +11,7 @@ Provides byte-accurate ports of upstream WASDDestroy/post-abl-fastboot:
 
 Original project: coolapk@WASD_Destroy (https://github.com/WASDDestroy/post-abl-fastboot)
 Automation wrapper: coolapk@許憶 (https://github.com/xuyi726/pabl-fb-auto-relock)
+Collaborator: coolapk@小鑫不会玩机呀 (https://github.com/xiaoxin-creator)
 Non-commercial personal use only. Paid flashing/charging others is strictly prohibited.
 """
 
@@ -81,6 +82,7 @@ DEVICE_DISPLAY_NAMES = {
     "sm8750/xiaomi-annibale": "Redmi K90 / POCO F8 Pro (annibale / P11)",
     "sm8750/xiaomi-bixi": "Xiaomi MIX Flip 2 (bixi / O8) [折叠屏须展开内屏, 须OS3.0.6.0 ABL]",
     "sm8735/xiaomi-onyx": "Redmi Turbo 4 Pro (onyx / 25053RT47C) [SM8735, 须OS3.0.11.0 ABL]",
+    "sm8550/xiaomi-vermeer": "Redmi K70 (vermeer / 23113RKC6C) [SM8550, 须OS3.0.9.0 ABL] 合作者:coolapk@小鑫不会玩机呀",
     "sm8750/xiaomi-miro": "Redmi K80 Pro / POCO F7 Ultra (miro / 24122RKC7C) 收编自coolapk@陈情安",
     "sm8475/xiaomi-mayfly": "Xiaomi 12S (mayfly / L3S) [不支持NO_AVB伪回锁]",
 }
@@ -135,6 +137,13 @@ NIGHTLY_DEVICES = [
         "display": DEVICE_DISPLAY_NAMES["sm8735/xiaomi-onyx"],
         "aliases": ["onyx", "25053RT47C", "Redmi Turbo 4 Pro", "xiaomi-onyx"],
         "note": "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #9)",
+    },
+    {
+        "spec": "sm8550/xiaomi-vermeer",
+        "productTag": "VERMEER",
+        "display": DEVICE_DISPLAY_NAMES["sm8550/xiaomi-vermeer"],
+        "aliases": ["vermeer", "23113RKC6C", "Redmi K70", "xiaomi-vermeer"],
+        "note": "上游 PR #18 (合作者:coolapk@小鑫不会玩机呀，SM8550，合入 Nightly/正式版后自动解锁在线下载，当前可配 --local-img 导入自建镜像)",
     },
 ]
 
@@ -204,6 +213,12 @@ XIAOMI_OLD_ABL_XBL_CATALOG: dict[str, dict[str, Any]] = {
         "relPath": "OS3.0.11.0.WPYCNXM/piano-ota_full-OS3.0.11.0.WPYCNXM-user-16.0-1491cbf14d.zip",
         "abl": {"offset": 344028, "length": 317388, "size": 335872, "sha256": "01b973c13113b678bc04fb1c122e742fbfc41ba94939bb3bda248d661e4538cb"},
         "xbl": {"offset": 9713482161, "length": 407388, "size": 1191936, "sha256": "886be892e0b91c35ea237a32530582a9b6025645dd8333b18bab3ca35c56fb92"},
+    },
+    "vermeer": {
+        "version": "OS3.0.9.0.WNKCNXM",
+        "relPath": "OS3.0.9.0.WNKCNXM/vermeer-ota_full-OS3.0.9.0.WNKCNXM-user-16.0-af90169c41.zip",
+        "abl": {"offset": 284310, "length": 227008, "size": 233472, "sha256": "a2fe718bd870cff79b7d9c453b4745d3a36145849935f2cedc37d5a9ab5abe32"},
+        "xbl": {"offset": 7497830337, "length": 439204, "size": 1200128, "sha256": "6bc11d4095af0be108aa81d010c465b061b89ebcd654e02c8a296af2812442ae"},
     },
     "warsaw": {
         "version": "OS3.0.302.0.WHPCNXM",

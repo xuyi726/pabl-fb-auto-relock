@@ -3,6 +3,7 @@
     PABL-FB 自动化伪回锁一键脚本（Windows 原生 PowerShell + .NET，零 Python 依赖）
     原作者: coolapk@WASD_Destroy (https://github.com/WASDDestroy/post-abl-fastboot)
     二改及封装自动化脚本: coolapk@許憶 (https://github.com/xuyi726/pabl-fb-auto-relock)
+    合作者: coolapk@小鑫不会玩机呀 (https://github.com/xiaoxin-creator)
     本脚本完全免费开源，严禁使用此脚本给他人使用或收费代刷！
 #>
 
@@ -22,7 +23,7 @@ $ErrorActionPreference = "Stop"
 # ==============================================================================
 # 0. 基础编码、TLS 1.2
 # ==============================================================================
-$WindowTitleText = "原作者coolapk@WASD_Destroy 二改及封装自动化脚本coolapk@許憶 此脚本已在github开源"
+$WindowTitleText = "原作者coolapk@WASD_Destroy 二改及封装自动化脚本coolapk@許憶 合作者:coolapk@小鑫不会玩机呀 此脚本已在github开源"
 $RepoUrl         = "https://github.com/xuyi726/pabl-fb-auto-relock"
 $UpstreamRepoUrl = "https://github.com/WASDDestroy/post-abl-fastboot"
 $UpdateJsonUrl   = "https://raw.githubusercontent.com/WASDDestroy/post-abl-fastboot/main/update.json"
@@ -2890,6 +2891,7 @@ $DeviceDisplayNames = @{
     "sm8750/xiaomi-annibale" = "Redmi K90 / POCO F8 Pro (annibale / P11)"
     "sm8750/xiaomi-bixi"     = "Xiaomi MIX Flip 2 (bixi / O8) [折叠屏须展开内屏, 须OS3.0.6.0 ABL]"
     "sm8735/xiaomi-onyx"     = "Redmi Turbo 4 Pro (onyx / 25053RT47C) [SM8735, 须OS3.0.11.0 ABL]"
+    "sm8550/xiaomi-vermeer"  = "Redmi K70 (vermeer / 23113RKC6C) [SM8550, 须OS3.0.9.0 ABL] 合作者:coolapk@小鑫不会玩机呀"
     "sm8750/xiaomi-miro"     = "Redmi K80 Pro / POCO F7 Ultra (miro / 24122RKC7C) 收编自coolapk@陈情安"
     "sm8475/xiaomi-mayfly"   = "Xiaomi 12S (mayfly / L3S) [不支持NO_AVB伪回锁]"
 }
@@ -2939,6 +2941,12 @@ $NightlyDeviceDefs = @(
         ProductTag = "ONYX"
         Aliases    = @("onyx", "25053RT47C", "Redmi Turbo 4 Pro", "xiaomi-onyx")
         Note       = "上游 Nightly 滚动构建优先 (v3.1.0 主干 PR #9)"
+    },
+    [PSCustomObject]@{
+        Spec       = "sm8550/xiaomi-vermeer"
+        ProductTag = "VERMEER"
+        Aliases    = @("vermeer", "23113RKC6C", "Redmi K70", "xiaomi-vermeer")
+        Note       = "上游 PR #18 (合作者:coolapk@小鑫不会玩机呀，SM8550，合入 Nightly/正式版后自动解锁在线下载，当前可配 -LocalPablImg 导入自建镜像)"
     }
 )
 
@@ -2988,6 +2996,11 @@ $DeviceSpecialNotes = @{
     "sm8735/xiaomi-onyx" = @(
         "1. NO_AVB 伪回锁运行环境须使用兼容旧版官方签名 abl（如 OS3.0.11.0.WOLCNXM / 3.0.306.0），本脚本支持从小米官方 CDN 流式按需提取对应旧版 abl/xbl（仅约 704 KiB），下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入（请先核对 ARB）。",
         "2. 请务必确认当前活动槽位为 _a；切勿在小米机型原厂 Fastboot 下盲目执行 fastboot --set-active=a！"
+    )
+    "sm8550/xiaomi-vermeer" = @(
+        "1. 仅适用于 Redmi K70 (vermeer / 23113RKC6C / SM8550)，切勿用于 K70 Pro / K70E / K70 至尊版！适配来源：合作者 coolapk@小鑫不会玩机呀 (https://github.com/WASDDestroy/post-abl-fastboot/pull/18)。",
+        "2. 实机验证基线为 OS3.0.308.0.WNKCNXM (Android 16，A 槽，anti=1)，须配用 OS3.0.9.0.WNKCNXM 官方签名旧版 abl（本脚本支持从小米官方 CDN 流式按需提取 OS3.0.9.0.WNKCNXM 旧版 abl/xbl，仅约 651 KiB，下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入）。",
+        "3. 重要提醒：切勿在原厂 Fastboot 直接刷未展开的 GPT4 或执行任何真实回锁命令 (oem lock / flashing lock)；推荐直接走本脚本开机 Root (ADB) 模式实时读取本机展开后的 LUN4 GPT4。若原数据是在解锁 ORANGE 态初始化的，首次切入 NO_AVB 可能需要清空 metadata/userdata 重建数据，请提前备份个人资料。"
     )
     "sm8750/xiaomi-miro" = @(
         "1. 本机型适配收编自 coolapk@陈情安（仓库 https://github.com/zhangtielei1-alt/redmi-k80-pro-pabl-fb），2026-12-30 已有社区真机实测成功反馈（样本有限，首次使用仍建议先备份并优先尝试 fastboot boot）。",
@@ -3045,6 +3058,12 @@ $XiaomiOldAblXblCatalog = @{
         RelPath = "OS3.0.11.0.WPYCNXM/piano-ota_full-OS3.0.11.0.WPYCNXM-user-16.0-1491cbf14d.zip"
         Abl     = [PSCustomObject]@{ Offset = [long]344028;     Length = [long]317388; Size = [long]335872;  Sha256 = "01b973c13113b678bc04fb1c122e742fbfc41ba94939bb3bda248d661e4538cb" }
         Xbl     = [PSCustomObject]@{ Offset = [long]9713482161; Length = [long]407388; Size = [long]1191936; Sha256 = "886be892e0b91c35ea237a32530582a9b6025645dd8333b18bab3ca35c56fb92" }
+    }
+    "vermeer" = [PSCustomObject]@{
+        Version = "OS3.0.9.0.WNKCNXM"
+        RelPath = "OS3.0.9.0.WNKCNXM/vermeer-ota_full-OS3.0.9.0.WNKCNXM-user-16.0-af90169c41.zip"
+        Abl     = [PSCustomObject]@{ Offset = [long]284310;     Length = [long]227008; Size = [long]233472;  Sha256 = "a2fe718bd870cff79b7d9c453b4745d3a36145849935f2cedc37d5a9ab5abe32" }
+        Xbl     = [PSCustomObject]@{ Offset = [long]7497830337; Length = [long]439204; Size = [long]1200128; Sha256 = "6bc11d4095af0be108aa81d010c465b061b89ebcd654e02c8a296af2812442ae" }
     }
     "warsaw" = [PSCustomObject]@{
         Version = "OS3.0.302.0.WHPCNXM"
@@ -3601,7 +3620,7 @@ function Show-BannerAndDevices {
     Set-ScriptWindowTitle -Title $WindowTitleText
 
     Write-Host "================================================================================" -ForegroundColor DarkCyan
-    Write-Host "原作者coolapk@WASD_Destroy 二改及封装自动化脚本coolapk@許憶" -ForegroundColor Cyan
+    Write-Host "原作者coolapk@WASD_Destroy 二改及封装自动化脚本coolapk@許憶 合作者:coolapk@小鑫不会玩机呀" -ForegroundColor Cyan
     Write-Host "此脚本已在github开源 如您是收费获取的 请要回来并拉黑 收费司马 收费司马 收费司马 不止司马还司全价" -ForegroundColor Red
     Write-Host "--------------------------------------------------------------------------------" -ForegroundColor DarkCyan
     Write-Host "免费开源地址 : $RepoUrl" -ForegroundColor Green
@@ -3622,9 +3641,9 @@ function Show-BannerAndDevices {
     }
     if ($PendingList -and $PendingList.Count -gt 0) {
         Write-Host "--------------------------------------------------------------------------------" -ForegroundColor DarkGray
-        Write-Host "【上游 v3.1.0 已合入机型(待官方发版自动解锁)】(发版前也可配 -LocalPablImg 导入自建镜像)" -ForegroundColor Cyan
+        Write-Host "【上游待合入/待发版机型(合入 Nightly 或正式版后自动解锁)】(发版前也可配 -LocalPablImg 导入自建镜像)" -ForegroundColor Cyan
         foreach ($p in $PendingList) {
-            $tag = if ($p.Category -eq "COMMUNITY_RESERVED") { "[社区预留]" } else { "[v3.1.0待发版]" }
+            $tag = if ($p.Category -eq "COMMUNITY_RESERVED") { "[社区预留]" } else { "[PR待合入/本地镜像]" }
             $color = if ($p.Category -eq "COMMUNITY_RESERVED") { "Yellow" } else { "Cyan" }
             $aliasStr = ($p.Aliases -join ", ")
             Write-Host ("  [-] {0} {1}" -f $tag, $p.Display) -ForegroundColor $color
@@ -4039,6 +4058,9 @@ function Test-SocPlatformMismatch {
     if ($DeviceSpec.StartsWith("sm8735/") -and ($soc -match "MT\d{4}|EXYNOS|KIRIN|TENSOR|SM8450|SM8475|SM8550|SM8650|SM8750")) {
         return [PSCustomObject]@{ Expected = "SM8735"; Actual = $soc }
     }
+    if ($DeviceSpec.StartsWith("sm8550/") -and ($soc -match "MT\d{4}|EXYNOS|KIRIN|TENSOR|SM8450|SM8475|SM8650|SM8735|SM8750")) {
+        return [PSCustomObject]@{ Expected = "SM8550"; Actual = $soc }
+    }
     return $null
 }
 
@@ -4110,9 +4132,9 @@ function Resolve-TargetDeviceWithGuard {
         Write-Host ""
         Write-Host "================================================================================" -ForegroundColor Yellow
         if ($match.Status -eq "PENDING_RELEASE") {
-            Write-Host "[提示] 已识别到上游 v3.1.0 主干已合入机型: $($pdev.Display)  [匹配特征: $($match.MatchedToken)]" -ForegroundColor Cyan
+            Write-Host "[提示] 已识别到已建档适配机型（待上游合入 Nightly/正式版）: $($pdev.Display)  [匹配特征: $($match.MatchedToken)]" -ForegroundColor Cyan
             Write-Host "       说明: $($pdev.Note)" -ForegroundColor Cyan
-            Write-Host "       官方 v3.1.0 Release 与 update.json 正式发布后，本脚本将自动解锁在线下载，无需更新脚本。" -ForegroundColor Gray
+            Write-Host "       上游合入并发布 Nightly 或正式版 update.json 后，本脚本将自动解锁在线下载，无需更新脚本。" -ForegroundColor Gray
         } else {
             Write-Host "[提示] 已识别到社区独立审计预留机型: $($pdev.Display)  [匹配特征: $($match.MatchedToken)]" -ForegroundColor Yellow
             Write-Host "       说明: $($pdev.Note)" -ForegroundColor Yellow

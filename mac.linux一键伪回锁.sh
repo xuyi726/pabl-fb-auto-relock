@@ -3,13 +3,14 @@
 # PABL-FB 自动化伪回锁一键脚本（macOS / Linux 版，完全兼容 macOS 自带 Bash 3.2）
 # 原作者: coolapk@WASD_Destroy (https://github.com/WASDDestroy/post-abl-fastboot)
 # 二改及封装自动化脚本: coolapk@許憶 (https://github.com/xuyi726/pabl-fb-auto-relock)
+# 合作者: coolapk@小鑫不会玩机呀 (https://github.com/xiaoxin-creator)
 # 本脚本完全免费开源，严禁使用此脚本给他人收费代刷！
 # ==============================================================================
 
 set -u
 set -o pipefail
 
-WINDOW_TITLE="原作者coolapk@WASD_Destroy 二改及封装自动化脚本coolapk@許憶 此脚本已在github开源"
+WINDOW_TITLE="原作者coolapk@WASD_Destroy 二改及封装自动化脚本coolapk@許憶 合作者:coolapk@小鑫不会玩机呀 此脚本已在github开源"
 REPO_URL="https://github.com/xuyi726/pabl-fb-auto-relock"
 UPSTREAM_URL="https://github.com/WASDDestroy/post-abl-fastboot"
 UPDATE_JSON_URL="https://raw.githubusercontent.com/WASDDestroy/post-abl-fastboot/main/update.json"
@@ -551,7 +552,7 @@ show_banner_and_devices() {
     set_window_title
 
     printf "${C_CYAN}================================================================================${C_RESET}\n"
-    printf "${C_CYAN}原作者coolapk@WASD_Destroy 二改及封装自动化脚本coolapk@許憶${C_RESET}\n"
+    printf "${C_CYAN}原作者coolapk@WASD_Destroy 二改及封装自动化脚本coolapk@許憶 合作者:coolapk@小鑫不会玩机呀${C_RESET}\n"
     printf "${C_RED}此脚本已在github开源 如您是收费获取的 请要回来并拉黑 收费司马 收费司马 收费司马 不止司马还司全价${C_RESET}\n"
     printf "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}\n"
     printf "${C_GREEN}免费开源地址 : %s${C_RESET}\n" "$REPO_URL"
@@ -574,10 +575,10 @@ for i, d in enumerate(data["devices"], 1):
 pending = data.get("pending_devices", [])
 if pending:
     print("--------------------------------------------------------------------------------")
-    print("\033[1;36m【上游 v3.1.0 已合入机型(待官方发版自动解锁)】(发版前也可配 --local-img 导入自建镜像)\033[0m")
+    print("\033[1;36m【上游待合入/待发版机型(合入 Nightly 或正式版后自动解锁)】(发版前也可配 --local-img 导入自建镜像)\033[0m")
     for p in pending:
         is_comm = p.get("category") == "COMMUNITY_RESERVED"
-        tag = "[社区预留]" if is_comm else "[v3.1.0待发版]"
+        tag = "[社区预留]" if is_comm else "[PR待合入/本地镜像]"
         clr = "\033[1;33m" if is_comm else "\033[1;36m"
         aliases = ", ".join(p["aliases"])
         print(f"{clr}  [-] {tag} {p[\"display\"]}\033[0m")
@@ -751,7 +752,7 @@ ANDROID_SLOT_PROP=""
 
 has_device_special_notes() {
     case "$1" in
-        sm8750/xiaomi-haotian|sm8750/xiaomi-dada|sm8750/xiaomi-xuanyuan|sm8750/xiaomi-warsaw|sm8750/xiaomi-annibale|sm8750/xiaomi-bixi|sm8735/xiaomi-onyx|sm8750/xiaomi-miro)
+        sm8750/xiaomi-haotian|sm8750/xiaomi-dada|sm8750/xiaomi-xuanyuan|sm8750/xiaomi-warsaw|sm8750/xiaomi-annibale|sm8750/xiaomi-bixi|sm8735/xiaomi-onyx|sm8550/xiaomi-vermeer|sm8750/xiaomi-miro)
             return 0 ;;
         *)
             return 1 ;;
@@ -786,6 +787,11 @@ print_device_special_notes() {
         sm8735/xiaomi-onyx)
             printf "${C_YELLOW}  1. NO_AVB 伪回锁运行环境须使用兼容旧版官方签名 abl（如 OS3.0.11.0.WOLCNXM / 3.0.306.0），本脚本支持从小米官方 CDN 流式按需提取对应旧版 abl/xbl（仅约 704 KiB），下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入（请先核对 ARB）。${C_RESET}\n"
             printf "${C_YELLOW}  2. 请务必确认当前活动槽位为 _a；切勿在小米机型原厂 Fastboot 下盲目执行 fastboot --set-active=a！${C_RESET}\n"
+            ;;
+        sm8550/xiaomi-vermeer)
+            printf "${C_YELLOW}  1. 仅适用于 Redmi K70 (vermeer / 23113RKC6C / SM8550)，切勿用于 K70 Pro / K70E / K70 至尊版！适配来源：合作者 coolapk@小鑫不会玩机呀 (https://github.com/WASDDestroy/post-abl-fastboot/pull/18)。${C_RESET}\n"
+            printf "${C_YELLOW}  2. 实机验证基线为 OS3.0.308.0.WNKCNXM (Android 16，A 槽，anti=1)，须配用 OS3.0.9.0.WNKCNXM 官方签名旧版 abl（本脚本支持从小米官方 CDN 流式按需提取 OS3.0.9.0.WNKCNXM 旧版 abl/xbl，仅约 651 KiB，下一步交互选 Y 即可自动提取校验并通过 Fastboot 刷入）。${C_RESET}\n"
+            printf "${C_YELLOW}  3. 重要提醒：切勿在原厂 Fastboot 直接刷未展开的 GPT4 或执行任何真实回锁命令 (oem lock / flashing lock)；推荐直接走本脚本开机 Root (ADB) 模式实时读取本机展开后的 LUN4 GPT4。若原数据是在解锁 ORANGE 态初始化的，首次切入 NO_AVB 可能需要清空 metadata/userdata 重建数据，请提前备份个人资料。${C_RESET}\n"
             ;;
         sm8750/xiaomi-miro)
             printf "${C_YELLOW}  1. 本机型适配收编自 coolapk@陈情安（仓库 https://github.com/zhangtielei1-alt/redmi-k80-pro-pabl-fb），2026-12-30 已有社区真机实测成功反馈（样本有限，首次使用仍建议先备份并优先尝试 fastboot boot）。${C_RESET}\n"
@@ -825,6 +831,10 @@ check_soc_mismatch_and_guard() {
         sm8735/*)
             expected_soc="SM8735"
             bad_re='MT[0-9]{4}|EXYNOS|KIRIN|TENSOR|SM8450|SM8475|SM8550|SM8650|SM8750'
+            ;;
+        sm8550/*)
+            expected_soc="SM8550"
+            bad_re='MT[0-9]{4}|EXYNOS|KIRIN|TENSOR|SM8450|SM8475|SM8650|SM8735|SM8750'
             ;;
         *)
             return 0
@@ -1016,9 +1026,9 @@ detect_and_guard_device() {
         echo ""
         printf "${C_YELLOW}================================================================================${C_RESET}\n"
         if [ "$status" = "PENDING_RELEASE" ]; then
-            printf "${C_CYAN}[提示] 已识别到上游 v3.1.0 主干已合入机型: %s  [匹配特征: %s]${C_RESET}\n" "$TARGET_DISPLAY" "$matched_tok"
+            printf "${C_CYAN}[提示] 已识别到已建档适配机型（待上游合入 Nightly/正式版）: %s  [匹配特征: %s]${C_RESET}\n" "$TARGET_DISPLAY" "$matched_tok"
             printf "${C_CYAN}       说明: %s${C_RESET}\n" "$p_note"
-            printf "${C_GRAY}       官方 v3.1.0 Release 与 update.json 正式发布后，本脚本将自动解锁在线下载，无需更新脚本。${C_RESET}\n"
+            printf "${C_GRAY}       上游合入并发布 Nightly 或正式版 update.json 后，本脚本将自动解锁在线下载，无需更新脚本。${C_RESET}\n"
         else
             printf "${C_YELLOW}[提示] 已识别到社区独立审计预留机型: %s  [匹配特征: %s]${C_RESET}\n" "$TARGET_DISPLAY" "$matched_tok"
             printf "${C_YELLOW}       说明: %s${C_RESET}\n" "$p_note"
