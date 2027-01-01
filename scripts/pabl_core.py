@@ -163,7 +163,7 @@ COMMUNITY_SUPPORTED_DEVICES = [
         "extractZipEntry": "",
         "rangeStart": -1,
         "rangeEnd": -1,
-        "sha256": "ff0bdf12f100f1d503ef7b82e88852e9e4637766a2c5cfd6e64a0d962b7e9f18",
+        "sha256": "bbef23bd9169d4cac89a6eb2d12ddb186db4ad7fb3e9f283472cd4fb744115ce",
         "display": DEVICE_DISPLAY_NAMES["sm8550/xiaomi-socrates"],
         "aliases": ["socrates", "22127RK46C", "Redmi K60 Pro", "xiaomi-socrates"],
         "note": "合作者:coolapk@小鑫不会玩机呀 (Release: https://github.com/xiaoxin-creator/k60pro-pabl-fb/releases/tag/k70-k60-pabl-20261231)",
