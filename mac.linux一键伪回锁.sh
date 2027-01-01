@@ -1460,6 +1460,193 @@ set_misc_primary_boot_android() {
     return 0
 }
 
+write_flash_state() {
+    local bdir="$1" st="$2" ser="$3" spec="$4" slot="$5" mode="$6"
+    [ -d "$bdir" ] || return 0
+    python3 -c '
+import datetime, json, sys
+obj = {"state": sys.argv[2], "serial": sys.argv[3], "device_spec": sys.argv[4], "active_slot": sys.argv[5], "mode": sys.argv[6], "updated_at": datetime.datetime.now().isoformat()}
+open(sys.argv[1] + "/flash_state.json", "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+' "$bdir" "$st" "$ser" "$spec" "$slot" "$mode" 2>/dev/null || true
+}
+
+find_online_fb_serial() {
+    local pref="${1:-}"
+    local out
+    out="$("$FASTBOOT_BIN" devices 2>/dev/null || true)"
+    local hit=""
+    while IFS= read -r line; do
+        case "$line" in
+            *fastboot*)
+                local s="${line%%[[:space:]]*}"
+                if [ -z "$pref" ] || [ "$s" = "$pref" ]; then
+                    hit="$s"
+                    break
+                fi
+                ;;
+        esac
+    done <<EOF
+$out
+EOF
+    printf '%s' "$hit"
+}
+
+try_auto_repair_via_fastboot() {
+    local bdir="$1" ser="$2" slot="$3" wait_sec="${4:-0}" do_reboot="${5:-0}"
+    [ -d "$bdir" ] || return 1
+    [ "$slot" = "b" ] || slot="a"
+    local slot_up
+    slot_up="$(to_upper "$slot")"
+    local fb_both="$bdir/gpt_staged/Stock_GPT_both4_${slot_up}.bin"
+    if [ ! -f "$fb_both" ] || [ "$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$fb_both" 2>/dev/null || echo 0)" -ne 45056 ]; then
+        if [ -f "$bdir/gpt_live/gpt_main4.bin" ]; then
+            local rj
+            rj="$(python3 "$CORE_PY" patch-fastboot-gpt --main "$bdir/gpt_live/gpt_main4.bin" --out-dir "$bdir/gpt_repair_tmp" --mode restore --expect-slot "$slot" 2>/dev/null || true)"
+            local cand
+            cand="$(json_get "$rj" "fastboot_both_target_path")"
+            if [ -n "$cand" ] && [ -f "$cand" ]; then
+                fb_both="$cand"
+            fi
+        fi
+    fi
+    if [ ! -f "$fb_both" ] || [ "$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$fb_both" 2>/dev/null || echo 0)" -ne 45056 ]; then
+        err "自动修复失败：缺少合法的 45056B Stock_GPT_both4_${slot_up}.bin ($bdir)"
+        return 1
+    fi
+
+    local stock_boot="$bdir/partitions_live/boot_${slot}.img"
+    local boot_valid=0
+    if [ -f "$stock_boot" ] && [ -s "$stock_boot" ]; then
+        boot_valid=1
+        if [ -f "$bdir/backup_manifest.json" ]; then
+            local exp_sha got_sha
+            exp_sha="$(python3 -c '
+import json, sys
+try:
+    bm = json.load(open(sys.argv[1], encoding="utf-8"))
+    for p in bm.get("partitions", []):
+        pn = p.get("PartName") or p.get("part_name") or ""
+        sh = p.get("Sha256") or p.get("sha256") or ""
+        if pn == "boot_" + sys.argv[2] and len(sh) == 64:
+            print(sh.lower()); break
+except Exception:
+    pass
+' "$bdir/backup_manifest.json" "$slot" 2>/dev/null || true)"
+            if [ -n "$exp_sha" ]; then
+                got_sha="$(python3 "$CORE_PY" sha256 "$stock_boot")"
+                if [ "$got_sha" != "$exp_sha" ]; then
+                    err "自动修复拒绝写入损坏的原厂 boot_${slot}.img（SHA-256 与清单不符）。"
+                    boot_valid=0
+                fi
+            fi
+        fi
+    fi
+
+    local fb_ser="" elapsed=0
+    while true; do
+        fb_ser="$(find_online_fb_serial "$ser")"
+        [ -n "$fb_ser" ] && break
+        [ "$elapsed" -ge "$wait_sec" ] && return 1
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+
+    warn "已在 Fastboot 检测到设备 $fb_ser，正在自动按安全顺序修复分区表（先 GPT4，后 boot）..."
+    if ! fb_run "$fb_ser" flash partition:4 "$fb_both"; then
+        err "  [1/2] Fastboot 自动修复 partition:4 失败！"
+        return 1
+    fi
+    fb_run "$fb_ser" set_active "$slot" >/dev/null 2>&1 || true
+    ok "  [1/2] Fastboot 自动修复原厂 LUN4 分区表 (partition:4) 成功！"
+
+    local boot_ok=0
+    if [ "$boot_valid" -eq 1 ]; then
+        local chk_pabl btarget="boot_${slot}"
+        chk_pabl="$(fb_getvar "$fb_ser" pabl-fb-device)"
+        [ -n "$chk_pabl" ] && btarget="raw_boot_${slot}"
+        if fb_run "$fb_ser" flash "$btarget" "$stock_boot"; then
+            boot_ok=1
+            ok "  [2/2] Fastboot 自动恢复原厂 $btarget 成功！"
+        else
+            err "  [2/2] Fastboot 自动恢复 $btarget 失败！"
+        fi
+    else
+        warn "  [2/2] 未找到通过校验的原厂 boot_${slot}.img，已仅完成 LUN4 分区表修复。"
+    fi
+
+    if [ "$boot_ok" -eq 1 ]; then
+        write_flash_state "$bdir" "rolled_back" "$fb_ser" "" "$slot" "fastboot"
+        DEVICE_MODIFIED=0
+        ok "自动防砖修复完成！原厂 LUN4 分区表与原厂 boot_${slot} 已全部恢复。"
+        if [ "$do_reboot" = "1" ]; then
+            info "正在自动重启回原厂系统..."
+            fb_run "$fb_ser" reboot >/dev/null 2>&1 || true
+        fi
+    fi
+    return 0
+}
+
+auto_recover_interrupted_flash() {
+    local hit_info="" hit_dir="" hit_slot="a" hit_spec=""
+    hit_info="$(python3 -c '
+import json, os, sys
+root, serial = sys.argv[1], sys.argv[2]
+if not os.path.isdir(root):
+    sys.exit(0)
+dirs = []
+for name in os.listdir(root):
+    full = os.path.join(root, name)
+    if os.path.isdir(full):
+        dirs.append((os.path.getmtime(full), full))
+dirs.sort(reverse=True)
+for _, full in dirs:
+    st_p = os.path.join(full, "flash_state.json")
+    mf_p = os.path.join(full, "backup_manifest.json")
+    if not (os.path.isfile(st_p) and os.path.isfile(mf_p)):
+        continue
+    try:
+        st = json.load(open(st_p, encoding="utf-8"))
+        if st.get("state") == "in_progress" and st.get("serial") == serial:
+            print((st.get("active_slot") or "a") + "\t" + (st.get("device_spec") or "") + "\t" + full)
+            break
+    except Exception:
+        pass
+' "$BACKUPS_ROOT" "$CONN_SERIAL" 2>/dev/null || true)"
+    [ -n "$hit_info" ] || return 1
+    hit_slot="${hit_info%%	*}"
+    local rest="${hit_info#*	}"
+    hit_spec="${rest%%	*}"
+    hit_dir="${rest#*	}"
+    [ -n "$hit_dir" ] || return 1
+    [ "$hit_slot" = "b" ] || hit_slot="a"
+
+    echo ""
+    printf "${C_RED}================================================================================${C_RESET}\n"
+    printf "${C_RED}【防砖保护已触发：检测到该设备上一次刷写异常中断/未完成！】${C_RESET}\n"
+    printf "${C_YELLOW}  设备序列号 : %s${C_RESET}\n" "$CONN_SERIAL"
+    printf "${C_YELLOW}  上次机型   : %s (槽位 _%s)${C_RESET}\n" "$hit_spec" "$hit_slot"
+    printf "  备份目录   : %s\n" "$hit_dir"
+    printf "${C_RED}================================================================================${C_RESET}\n"
+
+    if [ "$CONN_MODE" = "fastboot" ]; then
+        warn "设备当前处于 Fastboot，3 秒后将自动修复原厂 LUN4 分区表并恢复原厂 boot_${hit_slot}（按 Ctrl+C 可取消）..."
+        sleep 1; echo "  自动修复倒计时: 2 ..."; sleep 1; echo "  自动修复倒计时: 1 ..."; sleep 1
+        try_auto_repair_via_fastboot "$hit_dir" "$CONN_SERIAL" "$hit_slot" 0 1 || die "自动修复未完全成功，请查看 $hit_dir/失败救援指南.txt"
+        return 0
+    else
+        warn "检测到设备当前已开机；若上次刷写中断导致分区表异常，可在此直接恢复原厂备份。"
+        local ans
+        read -r -p "输入 Y 按备份还原原厂，直接回车跳过并继续: " ans
+        if [ "$(to_upper "$ans")" = "Y" ]; then
+            run_restore_stock
+            write_flash_state "$hit_dir" "rolled_back" "$CONN_SERIAL" "$hit_spec" "$hit_slot" "adb"
+            return 0
+        fi
+        write_flash_state "$hit_dir" "dismissed" "$CONN_SERIAL" "$hit_spec" "$hit_slot" "adb"
+        return 1
+    fi
+}
+
 # ==============================================================================
 # 6. 模式 A：ADB Root 全自动一键伪回锁
 # ==============================================================================
@@ -1707,14 +1894,18 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
     sleep 1; echo "  倒计时: 2 ..."; sleep 1; echo "  倒计时: 1 ..."; sleep 1
 
     info "步骤 [5/8] 正在写入 boot_${live_slot} 并执行全量回读 SHA-256 校验..."
+    write_flash_state "$bak_dir" "in_progress" "$CONN_SERIAL" "$TARGET_SPEC" "$live_slot" "adb"
     DEVICE_MODIFIED=1
     if ! write_block_verified "$packed_boot" "$boot_blk" 4096 0 "$packed_sha"; then
         warn "boot_${live_slot} 写入/回读失败！此时 LUN4 GPT 一字节未动，正在自动回滚还原原厂 boot..."
         if write_block_verified "$boot_bak_file" "$boot_blk" 4096 0 "$boot_bak_sha"; then
             DEVICE_MODIFIED=0
+            write_flash_state "$bak_dir" "rolled_back" "$CONN_SERIAL" "$TARGET_SPEC" "$live_slot" "adb"
             ok "自动回滚成功！原厂 boot_${live_slot} 已 100% 还原。"
         else
-            err "自动回滚失败！请立即参考 $bak_dir/失败救援指南.txt 救援！"
+            err "ADB 自动回滚失败，自动尝试 Fastboot 二级修复..."
+            try_auto_repair_via_fastboot "$bak_dir" "$CONN_SERIAL" "$live_slot" 15 1 || \
+                err "请立即参考 $bak_dir/失败救援指南.txt 救援！"
         fi
         die "boot_${live_slot} 写入异常已中止。"
     fi
@@ -1732,14 +1923,19 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
 
         if ! write_block_verified "$b_tgt" "$LUN4_DISK" "$LUN4_SS" "$bak_pe_lba" "$b_sha" || \
            ! write_block_verified "$p_tgt" "$LUN4_DISK" "$LUN4_SS" 0 "$p_sha"; then
-            warn "LUN4 GPT 写入/回读失败！正在执行紧急自动回滚..."
-            if write_block_verified "$gpt_live/gpt_backup4.bin" "$LUN4_DISK" "$LUN4_SS" "$bak_pe_lba" "$bak_orig_sha" && \
-               write_block_verified "$gpt_live/gpt_main4.bin" "$LUN4_DISK" "$LUN4_SS" 0 "$main_orig_sha" && \
-               write_block_verified "$boot_bak_file" "$boot_blk" 4096 0 "$boot_bak_sha"; then
+            warn "LUN4 GPT 写入/回读失败！正在执行紧急自动回滚（独立恢复原厂备表 -> 主表 -> 原厂 boot）..."
+            local bak_ok=0 main_ok=0 boot_ok=0
+            write_block_verified "$gpt_live/gpt_backup4.bin" "$LUN4_DISK" "$LUN4_SS" "$bak_pe_lba" "$bak_orig_sha" && bak_ok=1 || err "  备 GPT 回滚失败！"
+            write_block_verified "$gpt_live/gpt_main4.bin" "$LUN4_DISK" "$LUN4_SS" 0 "$main_orig_sha" && main_ok=1 || err "  主 GPT 回滚失败！"
+            write_block_verified "$boot_bak_file" "$boot_blk" 4096 0 "$boot_bak_sha" && boot_ok=1 || err "  原厂 boot_${live_slot} 回滚失败！"
+            if [ "$bak_ok" -eq 1 ] && [ "$main_ok" -eq 1 ] && [ "$boot_ok" -eq 1 ]; then
                 DEVICE_MODIFIED=0
+                write_flash_state "$bak_dir" "rolled_back" "$CONN_SERIAL" "$TARGET_SPEC" "$live_slot" "adb"
                 ok "紧急自动回滚 100% 成功！手机已恢复原始状态。"
             else
-                err "紧急回滚未能完全成功！请立即查看 $bak_dir/失败救援指南.txt！"
+                warn "ADB 紧急回滚未全部完成 (bak=$bak_ok main=$main_ok boot=$boot_ok)，自动检测 Fastboot 二级分区表修复..."
+                try_auto_repair_via_fastboot "$bak_dir" "$CONN_SERIAL" "$live_slot" 15 1 || \
+                    err "请保持数据线连接并立即查看 $bak_dir/失败救援指南.txt（进 Fastboot 重跑脚本将自动修复分区表）！"
             fi
             die "LUN4 GPT 写入异常已中止。"
         fi
@@ -1747,6 +1943,7 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
     else
         info "步骤 [6/8] LUN4 GPT 已是零空洞更名布局，跳过写入。"
     fi
+    write_flash_state "$bak_dir" "completed" "$CONN_SERIAL" "$TARGET_SPEC" "$live_slot" "adb"
 
     info "步骤 [7/8] 正在自动将 PABL Settings -> Primary Boot OS 切换为 Android (Trailing Boot)..."
     set_misc_primary_boot_android "$bak_dir" 0
@@ -1930,15 +2127,28 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
 
     ok "已生成 45056B 零空洞双端表（含完整 A/B 启动属性）: $fb_both"
 
+    write_flash_state "$outdir" "in_progress" "$CONN_SERIAL" "$TARGET_SPEC" "$fb_slot" "fastboot"
     DEVICE_MODIFIED=1
     info "1/4 刷入 PABL-FB 到 boot_${fb_slot}..."
-    fb_run "$CONN_SERIAL" flash "boot_${fb_slot}" "$pabl_local" || die "刷入 boot_${fb_slot} 失败！"
+    if ! fb_run "$CONN_SERIAL" flash "boot_${fb_slot}" "$pabl_local"; then
+        warn "刷入 boot_${fb_slot} 失败，正在尝试自动修复原厂分区表与 boot..."
+        try_auto_repair_via_fastboot "$outdir" "$CONN_SERIAL" "$fb_slot" 10 0 || true
+        die "刷入 boot_${fb_slot} 失败！"
+    fi
     info "2/4 刷入零空洞更名 GPT4 到 partition:4..."
-    fb_run "$CONN_SERIAL" flash partition:4 "$fb_both" || die "刷入 partition:4 失败！"
+    if ! fb_run "$CONN_SERIAL" flash partition:4 "$fb_both"; then
+        warn "刷入 partition:4 失败，正在尝试自动修复原厂分区表与 boot..."
+        try_auto_repair_via_fastboot "$outdir" "$CONN_SERIAL" "$fb_slot" 10 0 || true
+        die "刷入 partition:4 失败！"
+    fi
     info "3/4 激活槽位 _${fb_slot} (fastboot set_active ${fb_slot})..."
     fb_run "$CONN_SERIAL" set_active "$fb_slot" >/dev/null 2>&1 || true
     info "4/4 重启进入 PABL-FB..."
-    fb_run "$CONN_SERIAL" reboot
+    if ! fb_run "$CONN_SERIAL" reboot; then
+        warn "Fastboot 重启指令失败，正在尝试自动修复原厂分区表与 boot..."
+        try_auto_repair_via_fastboot "$outdir" "$CONN_SERIAL" "$fb_slot" 10 0 || true
+        die "Fastboot 重启失败！"
+    fi
 
     ok "请观察手机屏幕：等待 10 秒并同意 PABL-FB 非商业条款进入主界面后再按回车！"
     warn "（如果手机仍重启回原厂 Fastboot，直接按回车，脚本会自动检测并提供重试/一键还原原厂！）"
@@ -1971,6 +2181,7 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
             fb_run "$CONN_SERIAL" flash "boot_${fb_slot}" "$boot_in" || die "刷回原厂 boot_${fb_slot} 失败！"
             fb_run "$CONN_SERIAL" reboot
             DEVICE_MODIFIED=0
+            write_flash_state "$outdir" "rolled_back" "$CONN_SERIAL" "$TARGET_SPEC" "$fb_slot" "fastboot"
             ok "已无损还原原厂并重启！"
             return 0
         else
@@ -1980,6 +2191,7 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
 
     fb_run "$CONN_SERIAL" flash kernel_boot "$boot_in"
     fb_run "$CONN_SERIAL" oem set-primary-boot android
+    write_flash_state "$outdir" "completed" "$CONN_SERIAL" "$TARGET_SPEC" "$fb_slot" "fastboot"
     ok "尾随内核刷入完成且已设默认启动 Android！"
 }
 
@@ -2499,6 +2711,12 @@ main() {
         read -r -p "请选择 [1-3]: " sel
         if [ "$sel" = "2" ]; then run_restore_stock; read -r -p "按回车键退出..." _ || true; exit 0; fi
         if [ "$sel" = "3" ]; then run_flash_abl_xbl; read -r -p "按回车键退出..." _ || true; exit 0; fi
+    fi
+
+    if auto_recover_interrupted_flash; then
+        echo ""
+        read -r -p "防砖自动修复流程已结束，按回车键关闭..." _ || true
+        exit 0
     fi
 
     detect_and_guard_device

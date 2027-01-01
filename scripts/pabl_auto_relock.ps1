@@ -4576,6 +4576,15 @@ function Show-FailureRecoveryAdvice {
             Write-Host "  $($script:CurrentBackupDir)\失败救援指南.txt" -ForegroundColor White
         }
         Write-Host "若手机仍在线，请直接使用本脚本【一键还原原厂】功能，按『先 GPT 后 boot』顺序恢复原厂备份！" -ForegroundColor Yellow
+        if ($script:CurrentBackupDir -and $script:CurrentSlot) {
+            try {
+                $fbTry = Find-OnlineFastbootSerial -PreferredSerial $script:CurrentSerial
+                if (-not [string]::IsNullOrWhiteSpace($fbTry)) {
+                    Write-Warn "检测到设备当前处于 Fastboot 模式，正在尝试最后兜底自动修复原厂分区表..."
+                    $null = Invoke-AutoRepairViaFastboot -BackupDir $script:CurrentBackupDir -DevSerial $script:CurrentSerial -Slot $script:CurrentSlot -WaitSec 0
+                }
+            } catch {}
+        }
     }
     if ($script:LogFile) {
         Write-Host "完整运行日志: $script:LogFile" -ForegroundColor Gray
@@ -4996,6 +5005,254 @@ function Invoke-SetMiscPrimaryBootAndroid {
     }
 }
 
+function Write-FlashState {
+    param(
+        [string]$BackupDir, [string]$State, [string]$DevSerial,
+        [string]$DeviceSpec, [string]$Slot, [string]$Mode
+    )
+    if ([string]::IsNullOrWhiteSpace($BackupDir) -or -not (Test-Path -LiteralPath $BackupDir)) { return }
+    try {
+        $obj = @{
+            state       = $State
+            serial      = $DevSerial
+            device_spec = $DeviceSpec
+            active_slot = $Slot
+            mode        = $Mode
+            updated_at  = (Get-Date).ToString("o")
+        }
+        $path = Join-Path $BackupDir "flash_state.json"
+        [System.IO.File]::WriteAllText($path, ($obj | ConvertTo-Json -Depth 3), [System.Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
+function Get-StockBootExpectedSha {
+    param([string]$BackupDir, [string]$Slot)
+    $mfPath = Join-Path $BackupDir "backup_manifest.json"
+    if (-not (Test-Path -LiteralPath $mfPath)) { return "" }
+    try {
+        $bm = (Get-Content -LiteralPath $mfPath -Raw -Encoding UTF8) | ConvertFrom-Json
+        if ($bm.partitions) {
+            foreach ($p in $bm.partitions) {
+                $pn = if ($p.PartName) { $p.PartName } elseif ($p.part_name) { $p.part_name } else { "" }
+                $sh = if ($p.Sha256) { $p.Sha256 } elseif ($p.sha256) { $p.sha256 } else { "" }
+                if ($pn -eq "boot_$Slot" -and $sh.Length -eq 64) { return $sh.ToLowerInvariant() }
+            }
+        }
+    } catch {}
+    return ""
+}
+
+function Find-OnlineFastbootSerial {
+    param([string]$PreferredSerial = "")
+    $res = Invoke-Fastboot -DevSerial "" -ArgsList @("devices") -NoCheck
+    if ($res.ExitCode -ne 0) { return "" }
+    $found = @()
+    foreach ($line in ($res.StdOut -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t -match "^(\S+)\s+fastboot\b") { $found += $Matches[1] }
+    }
+    if ($found.Count -eq 0) { return "" }
+    if (-not [string]::IsNullOrWhiteSpace($PreferredSerial)) {
+        if ($found -contains $PreferredSerial) { return $PreferredSerial }
+        return ""
+    }
+    if ($found.Count -eq 1) { return $found[0] }
+    return ""
+}
+
+function Wait-ForFastbootSerialBrief {
+    param([string]$PreferredSerial = "", [int]$TimeoutSec = 15)
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $ser = Find-OnlineFastbootSerial -PreferredSerial $PreferredSerial
+        if (-not [string]::IsNullOrWhiteSpace($ser)) { return $ser }
+        Start-Sleep -Seconds 1
+    }
+    return ""
+}
+
+function Invoke-AutoRepairViaFastboot {
+    param(
+        [string]$BackupDir, [string]$DevSerial, [string]$Slot,
+        [int]$WaitSec = 0, [switch]$RebootAfter
+    )
+    if ([string]::IsNullOrWhiteSpace($BackupDir) -or -not (Test-Path -LiteralPath $BackupDir)) { return $false }
+    if ($Slot -ne "a" -and $Slot -ne "b") { $Slot = "a" }
+    $slotUpper = $Slot.ToUpperInvariant()
+
+    $fbBoth = Join-Path $BackupDir "gpt_staged\Stock_GPT_both4_$slotUpper.bin"
+    if (-not (Test-Path -LiteralPath $fbBoth) -or (Get-Item -LiteralPath $fbBoth).Length -ne 45056) {
+        $liveMain = Join-Path $BackupDir "gpt_live\gpt_main4.bin"
+        if (Test-Path -LiteralPath $liveMain) {
+            try {
+                $tmpDir = Join-Path $BackupDir "gpt_repair_tmp"
+                $rp = [PablAutoRelock.GptEngine]::PatchMainGptForFastboot($liveMain, $tmpDir, "restore", $Slot)
+                if ($rp.Ok -and $rp.FastbootBothTargetPath -and (Test-Path -LiteralPath $rp.FastbootBothTargetPath)) {
+                    $fbBoth = $rp.FastbootBothTargetPath
+                } elseif ($rp.Ok -and $rp.FastbootBothStockPath -and (Test-Path -LiteralPath $rp.FastbootBothStockPath)) {
+                    $fbBoth = $rp.FastbootBothStockPath
+                }
+            } catch {}
+        }
+    }
+    if (-not (Test-Path -LiteralPath $fbBoth) -or (Get-Item -LiteralPath $fbBoth).Length -ne 45056) {
+        Write-Err "自动修复失败：备份目录缺少合法的 45056B Stock_GPT_both4_$slotUpper.bin ($BackupDir)"
+        return $false
+    }
+
+    $stockBoot = Join-Path $BackupDir "partitions_live\boot_$Slot.img"
+    $bootValid = (Test-Path -LiteralPath $stockBoot) -and ((Get-Item -LiteralPath $stockBoot).Length -gt 0)
+    if ($bootValid) {
+        $expBootSha = Get-StockBootExpectedSha -BackupDir $BackupDir -Slot $Slot
+        if ($expBootSha) {
+            $gotBootSha = [PablAutoRelock.CryptoHelper]::Sha256File($stockBoot)
+            if (-not $gotBootSha.Equals($expBootSha, [StringComparison]::OrdinalIgnoreCase)) {
+                Write-Err "自动修复拒绝写入损坏的原厂 boot_$Slot.img（SHA-256 与 backup_manifest.json 不符）。"
+                $bootValid = $false
+            }
+        }
+    }
+
+    $fbSer = if ($WaitSec -gt 0) {
+        Wait-ForFastbootSerialBrief -PreferredSerial $DevSerial -TimeoutSec $WaitSec
+    } else {
+        Find-OnlineFastbootSerial -PreferredSerial $DevSerial
+    }
+    if ([string]::IsNullOrWhiteSpace($fbSer)) { return $false }
+
+    Write-Warn "已在 Fastboot 检测到设备 $fbSer，正在自动按安全顺序修复分区表（先 GPT4，后 boot）..."
+    $gptOk = $false
+    $bootOk = $false
+    try {
+        Invoke-Fastboot -DevSerial $fbSer -ArgsList @("flash", "partition:4", $fbBoth) | Out-Null
+        Invoke-Fastboot -DevSerial $fbSer -ArgsList @("set_active", $Slot) -NoCheck | Out-Null
+        $gptOk = $true
+        Write-Ok "  [1/2] Fastboot 自动修复原厂 LUN4 分区表 (partition:4) 成功！"
+    } catch {
+        Write-Err "  [1/2] Fastboot 自动修复 partition:4 失败: $($_.Exception.Message)"
+        return $false
+    }
+
+    if ($bootValid) {
+        $isPabl = -not [string]::IsNullOrWhiteSpace((Get-FastbootVar -DevSerial $fbSer -VarName "pabl-fb-device"))
+        $bootTarget = if ($isPabl) { "raw_boot_$Slot" } else { "boot_$Slot" }
+        try {
+            Invoke-Fastboot -DevSerial $fbSer -ArgsList @("flash", $bootTarget, $stockBoot) | Out-Null
+            $bootOk = $true
+            Write-Ok "  [2/2] Fastboot 自动恢复原厂 $bootTarget 成功！"
+        } catch {
+            Write-Err "  [2/2] Fastboot 自动恢复 $bootTarget 失败: $($_.Exception.Message)"
+        }
+    } else {
+        Write-Warn "  [2/2] 未找到通过校验的原厂 boot_$Slot.img，已仅完成 LUN4 分区表修复。"
+    }
+
+    if ($gptOk -and $bootOk) {
+        Write-FlashState -BackupDir $BackupDir -State "rolled_back" -DevSerial $fbSer -DeviceSpec "" -Slot $Slot -Mode "fastboot"
+        $script:DeviceModified = $false
+        Write-Ok "自动防砖修复完成！原厂 LUN4 分区表与原厂 boot_$Slot 已全部恢复。"
+        if ($RebootAfter) {
+            Write-Info "正在自动重启回原厂系统..."
+            Invoke-Fastboot -DevSerial $fbSer -ArgsList @("reboot") -NoCheck | Out-Null
+        }
+        return $true
+    }
+    return $gptOk
+}
+
+function Invoke-AutoRecoverInterruptedFlash {
+    param($Connection)
+    if (-not (Test-Path -LiteralPath $BackupsRoot)) { return $false }
+    $dirs = Get-ChildItem -LiteralPath $BackupsRoot -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
+    $hitDir = $null
+    $hitState = $null
+    foreach ($d in $dirs) {
+        $stPath = Join-Path $d.FullName "flash_state.json"
+        $mfPath = Join-Path $d.FullName "backup_manifest.json"
+        if (-not (Test-Path -LiteralPath $stPath) -or -not (Test-Path -LiteralPath $mfPath)) { continue }
+        try {
+            $st = (Get-Content -LiteralPath $stPath -Raw -Encoding UTF8) | ConvertFrom-Json
+            if ($st.state -eq "in_progress" -and $st.serial -eq $Connection.Serial) {
+                $hitDir = $d.FullName
+                $hitState = $st
+                break
+            }
+        } catch {}
+    }
+    if (-not $hitDir) { return $false }
+
+    $slot = if ($hitState.active_slot -eq "b") { "b" } else { "a" }
+    Write-Host ""
+    Write-Host "================================================================================" -ForegroundColor Red
+    Write-Host "【防砖保护已触发：检测到该设备上一次刷写异常中断/未完成！】" -ForegroundColor Red
+    Write-Host "  设备序列号 : $($Connection.Serial)" -ForegroundColor Yellow
+    Write-Host "  上次机型   : $($hitState.device_spec) (槽位 _$slot)" -ForegroundColor Yellow
+    Write-Host "  备份目录   : $hitDir" -ForegroundColor White
+    Write-Host "================================================================================" -ForegroundColor Red
+
+    if ($Connection.Mode -eq "fastboot") {
+        Write-Warn "设备当前处于 Fastboot，3 秒后将自动修复原厂 LUN4 分区表并恢复原厂 boot_$slot（按 Ctrl+C 可取消）..."
+        for ($s = 3; $s -ge 1; $s--) {
+            Write-Host "  自动修复倒计时: $s ..." -ForegroundColor Yellow
+            Start-Sleep -Seconds 1
+        }
+        $ok = Invoke-AutoRepairViaFastboot -BackupDir $hitDir -DevSerial $Connection.Serial -Slot $slot -WaitSec 0 -RebootAfter
+        if ($ok) { return $true }
+        throw "自动修复未完全成功，请查看 $hitDir\失败救援指南.txt 手动救援。"
+    } else {
+        # ADB 开机态：先只读检查当前 LUN4 GPT 是否真的受损，避免误覆写已正常开机的手机
+        $gptHealthy = $false
+        try {
+            $useSu = Detect-AdbRootMode -DevSerial $Connection.Serial
+            $disk = Discover-Lun4Disk -DevSerial $Connection.Serial -UseSu $useSu
+            $tmpDir = Join-Path $hitDir "auto_check_tmp"
+            $lg = Extract-LiveLun4Gpt -DevSerial $Connection.Serial -UseSu $useSu -DiskInfo $disk -OutDir $tmpDir
+            $mGpt = [PablAutoRelock.GptEngine]::Parse([System.IO.File]::ReadAllBytes($lg.MainPath))
+            $bGpt = [PablAutoRelock.GptEngine]::Parse([System.IO.File]::ReadAllBytes($lg.BakPath))
+            $vm = [PablAutoRelock.GptEngine]::Verify($mGpt, "any", "any")
+            $vb = [PablAutoRelock.GptEngine]::Verify($bGpt, "any", "any")
+            $gptHealthy = ($vm.Ok -and $vb.Ok)
+            if (-not $gptHealthy) {
+                Write-Err "检测到当前设备 LUN4 GPT 自检异常！main=[$($vm.Errors -join '; ')] bak=[$($vb.Errors -join '; ')]"
+                $ans = (Read-Host "按回车立即通过 ADB 自动修复原厂 LUN4 分区表与 boot_$slot（输入 N 跳过）").Trim().ToUpperInvariant()
+                if ($ans -ne "N") {
+                    $mainOrig = Join-Path $hitDir "gpt_live\gpt_main4.bin"
+                    $bakOrig  = Join-Path $hitDir "gpt_live\gpt_backup4.bin"
+                    $bootOrig = Join-Path $hitDir "partitions_live\boot_$slot.img"
+                    if ((Test-Path -LiteralPath $mainOrig) -and (Test-Path -LiteralPath $bakOrig)) {
+                        $mSha = [PablAutoRelock.CryptoHelper]::Sha256File($mainOrig)
+                        $bSha = [PablAutoRelock.CryptoHelper]::Sha256File($bakOrig)
+                        $bh = [PablAutoRelock.GptEngine]::Parse([System.IO.File]::ReadAllBytes($bakOrig))
+                        Write-BlockFileVerified -DevSerial $Connection.Serial -UseSu $useSu -LocalFile $bakOrig -BlockPath $disk.DiskPath -Bs $disk.SectorSize -SeekSectors $bh.PartEntryLba -ExpectedSha256 $bSha
+                        Write-BlockFileVerified -DevSerial $Connection.Serial -UseSu $useSu -LocalFile $mainOrig -BlockPath $disk.DiskPath -Bs $disk.SectorSize -SeekSectors 0 -ExpectedSha256 $mSha
+                        Write-Ok "已通过 ADB 自动修复原厂 LUN4 主/备 GPT！"
+                    }
+                    if (Test-Path -LiteralPath $bootOrig) {
+                        $bootPart = Resolve-PartitionBlock -DevSerial $Connection.Serial -UseSu $useSu -PartName "boot_$slot"
+                        $bootSha = [PablAutoRelock.CryptoHelper]::Sha256File($bootOrig)
+                        Write-BlockFileVerified -DevSerial $Connection.Serial -UseSu $useSu -LocalFile $bootOrig -BlockPath $bootPart.BlockPath -Bs 4096 -SeekSectors 0 -ExpectedSha256 $bootSha
+                        Write-Ok "已通过 ADB 自动恢复原厂 boot_$slot！"
+                    }
+                    Write-FlashState -BackupDir $hitDir -State "rolled_back" -DevSerial $Connection.Serial -DeviceSpec $hitState.device_spec -Slot $slot -Mode "adb"
+                    return $true
+                }
+            }
+        } catch {}
+
+        if ($gptHealthy) {
+            Write-Warn "检测到设备当前已正常开机且 LUN4 GPT 自检通过；上次刷写记录停留在 in_progress。"
+            $ans = (Read-Host "输入 Y 按备份强制还原原厂，直接回车将旧记录标为已忽略并继续").Trim().ToUpperInvariant()
+            if ($ans -eq "Y") {
+                Invoke-RestoreStockMenu -Mode "adb" -DevSerial $Connection.Serial
+                Write-FlashState -BackupDir $hitDir -State "rolled_back" -DevSerial $Connection.Serial -DeviceSpec $hitState.device_spec -Slot $slot -Mode "adb"
+                return $true
+            }
+            Write-FlashState -BackupDir $hitDir -State "dismissed" -DevSerial $Connection.Serial -DeviceSpec $hitState.device_spec -Slot $slot -Mode "adb"
+        }
+    }
+    return $false
+}
+
 # ==============================================================================
 # 8. 模式 A：ADB Root 全自动一键伪回锁（含自动备份、无损尾随、回读校验与失败自动回滚）
 # ==============================================================================
@@ -5238,8 +5495,9 @@ function Invoke-AdbAutoRelock {
         Start-Sleep -Seconds 1
     }
 
-    # 6. 原子写盘 + 全量回读校验 + 异常自动回滚
+    # 6. 原子写盘 + 全量回读校验 + 异常独立自动回滚（含 Fastboot 二级分区表自动修复兜底）
     Write-Info "步骤 [5/8] 正在写入 boot_$liveSlot 并执行全量回读 SHA-256 校验..."
+    Write-FlashState -BackupDir $backupDir -State "in_progress" -DevSerial $devSerial -DeviceSpec $TargetDevice.Spec -Slot $liveSlot -Mode "adb"
     $script:DeviceModified = $true
     try {
         Write-BlockFileVerified -DevSerial $devSerial -UseSu $useSu -LocalFile $packedBootPath -BlockPath $bootPart.BlockPath -Bs 4096 -SeekSectors 0 -ExpectedSha256 $packRes.OutputSha256
@@ -5247,12 +5505,19 @@ function Invoke-AdbAutoRelock {
     } catch {
         Write-Err "boot_$liveSlot 写盘或校验失败: $($_.Exception.Message)"
         Write-Warn "此时 LUN4 GPT 尚未改动，正在自动回滚还原原厂 boot_$liveSlot..."
+        $rbOk = $false
         try {
             Write-BlockFileVerified -DevSerial $devSerial -UseSu $useSu -LocalFile $bootBak.File -BlockPath $bootPart.BlockPath -Bs 4096 -SeekSectors 0 -ExpectedSha256 $bootBak.Sha256
+            $rbOk = $true
             $script:DeviceModified = $false
+            Write-FlashState -BackupDir $backupDir -State "rolled_back" -DevSerial $devSerial -DeviceSpec $TargetDevice.Spec -Slot $liveSlot -Mode "adb"
             Write-Ok "自动回滚成功！原厂 boot_$liveSlot 已 100% 完整还原并通过校验。"
         } catch {
-            Write-Err "自动回滚失败: $($_.Exception.Message) —— 请立刻按备份目录内《失败救援指南.txt》处理！"
+            Write-Err "ADB 自动回滚失败: $($_.Exception.Message)"
+            $rbOk = Invoke-AutoRepairViaFastboot -BackupDir $backupDir -DevSerial $devSerial -Slot $liveSlot -WaitSec 15 -RebootAfter
+            if (-not $rbOk) {
+                Write-Err "请立即按备份目录内《失败救援指南.txt》处理！"
+            }
         }
         throw "boot_$liveSlot 写入异常已中止。"
     }
@@ -5269,21 +5534,38 @@ function Invoke-AdbAutoRelock {
             Write-Ok "  LUN4 主 GPT (LBA 0) 写盘及回读校验通过！"
         } catch {
             Write-Err "LUN4 GPT 写盘或校验失败: $($_.Exception.Message)"
-            Write-Warn "正在执行紧急自动回滚（恢复原厂 LUN4 备表 -> 主表 -> 原厂 boot_$liveSlot）..."
+            Write-Warn "正在执行紧急自动回滚（独立尝试恢复原厂备表 -> 主表 -> 原厂 boot_$liveSlot）..."
+            $bakOk = $false; $mainOk = $false; $bootOk = $false
             try {
                 Write-BlockFileVerified -DevSerial $devSerial -UseSu $useSu -LocalFile $liveGptFiles.BakPath -BlockPath $disk.DiskPath -Bs $disk.SectorSize -SeekSectors $gptPlan.BackupPartEntryLba -ExpectedSha256 $bakOrigSha
+                $bakOk = $true
+            } catch { Write-Err "  备 GPT 回滚失败: $($_.Exception.Message)" }
+            try {
                 Write-BlockFileVerified -DevSerial $devSerial -UseSu $useSu -LocalFile $liveGptFiles.MainPath -BlockPath $disk.DiskPath -Bs $disk.SectorSize -SeekSectors 0 -ExpectedSha256 $mainOrigSha
+                $mainOk = $true
+            } catch { Write-Err "  主 GPT 回滚失败: $($_.Exception.Message)" }
+            try {
                 Write-BlockFileVerified -DevSerial $devSerial -UseSu $useSu -LocalFile $bootBak.File -BlockPath $bootPart.BlockPath -Bs 4096 -SeekSectors 0 -ExpectedSha256 $bootBak.Sha256
+                $bootOk = $true
+            } catch { Write-Err "  原厂 boot_$liveSlot 回滚失败: $($_.Exception.Message)" }
+
+            if ($bakOk -and $mainOk -and $bootOk) {
                 $script:DeviceModified = $false
+                Write-FlashState -BackupDir $backupDir -State "rolled_back" -DevSerial $devSerial -DeviceSpec $TargetDevice.Spec -Slot $liveSlot -Mode "adb"
                 Write-Ok "紧急自动回滚 100% 成功！手机已恢复到刷前原始状态。"
-            } catch {
-                Write-Err "紧急回滚未能完全成功: $($_.Exception.Message) —— 请立即参考 $guidePath 救援！"
+            } else {
+                Write-Warn "ADB 紧急回滚未全部完成 (bak=$bakOk main=$mainOk boot=$bootOk)，自动检测 Fastboot 二级分区表修复..."
+                $fbFixed = Invoke-AutoRepairViaFastboot -BackupDir $backupDir -DevSerial $devSerial -Slot $liveSlot -WaitSec 15 -RebootAfter
+                if (-not $fbFixed) {
+                    Write-Err "请保持数据线连接并立即参考 $guidePath 救援（进入 Fastboot 后重新运行本脚本将自动修复分区表）！"
+                }
             }
             throw "LUN4 GPT 写入异常已中止。"
         }
     } else {
         Write-Info "步骤 [6/8] LUN4 GPT 已是零空洞更名布局，跳过写入。"
     }
+    Write-FlashState -BackupDir $backupDir -State "completed" -DevSerial $devSerial -DeviceSpec $TargetDevice.Spec -Slot $liveSlot -Mode "adb"
 
     # 7. 自动将 PABL-FB Primary Boot OS 切换为 Android (Trailing Boot)（misc+0x1000 4 KiB RMW + 回读校验）
     Write-Info "步骤 [7/8] 正在自动将 PABL Settings -> Primary Boot OS 切换为 Android (Trailing Boot)..."
@@ -5476,14 +5758,25 @@ function Invoke-FastbootAutoRelock {
     Write-Ok "已生成并校验 45056B 零空洞双端分区表（含完整 A/B 启动属性）: $($plan.FastbootBothTargetPath)"
     Write-Info "已同步生成原厂恢复表与救援指南: $guidePath"
     Write-Info "1/4 刷入 PABL-FB 到 boot_$slot..."
+    Write-FlashState -BackupDir $outDir -State "in_progress" -DevSerial $devSerial -DeviceSpec $TargetDevice.Spec -Slot $slot -Mode "fastboot"
     $script:DeviceModified = $true
-    Invoke-Fastboot -DevSerial $devSerial -ArgsList @("flash", "boot_$slot", $pablImgLocal) | Out-Null
-    Write-Info "2/4 刷入零空洞更名 GPT4 到 partition:4..."
-    Invoke-Fastboot -DevSerial $devSerial -ArgsList @("flash", "partition:4", $plan.FastbootBothTargetPath) | Out-Null
-    Write-Info "3/4 激活槽位 _$slot (fastboot set_active $slot)..."
-    Invoke-Fastboot -DevSerial $devSerial -ArgsList @("set_active", $slot) -NoCheck | Out-Null
-    Write-Info "4/4 重启进入 PABL-FB..."
-    Invoke-Fastboot -DevSerial $devSerial -ArgsList @("reboot") | Out-Null
+    try {
+        Invoke-Fastboot -DevSerial $devSerial -ArgsList @("flash", "boot_$slot", $pablImgLocal) | Out-Null
+        Write-Info "2/4 刷入零空洞更名 GPT4 到 partition:4..."
+        Invoke-Fastboot -DevSerial $devSerial -ArgsList @("flash", "partition:4", $plan.FastbootBothTargetPath) | Out-Null
+        Write-Info "3/4 激活槽位 _$slot (fastboot set_active $slot)..."
+        Invoke-Fastboot -DevSerial $devSerial -ArgsList @("set_active", $slot) -NoCheck | Out-Null
+        Write-Info "4/4 重启进入 PABL-FB..."
+        Invoke-Fastboot -DevSerial $devSerial -ArgsList @("reboot") | Out-Null
+    } catch {
+        Write-Err "Fastboot 刷入过程中断: $($_.Exception.Message)"
+        Write-Warn "正在自动修复原厂 LUN4 分区表 (partition:4) 并恢复原厂 boot_$slot..."
+        $autoOk = Invoke-AutoRepairViaFastboot -BackupDir $outDir -DevSerial $devSerial -Slot $slot -WaitSec 10
+        if (-not $autoOk) {
+            Write-Err "未能立即自动完成修复，请进入 Fastboot 后重新运行本脚本（将自动触发分区表修复），或查看 $guidePath！"
+        }
+        throw "Fastboot 刷入异常已中止。"
+    }
 
     Write-Host ""
     Write-Ok "请观察手机屏幕：等待 10 秒并同意 PABL-FB 非商业条款进入 PABL-FB 主界面后，再按回车！"
@@ -5525,6 +5818,7 @@ function Invoke-FastbootAutoRelock {
                 Write-Info "3/3 重启回原厂系统..."
                 Invoke-Fastboot -DevSerial $devSerial -ArgsList @("reboot") | Out-Null
                 $script:DeviceModified = $false
+                Write-FlashState -BackupDir $outDir -State "rolled_back" -DevSerial $devSerial -DeviceSpec $TargetDevice.Spec -Slot $slot -Mode "fastboot"
                 Write-Ok "已无损还原原厂并重启！您的系统与数据完全保留。"
                 return
             } else {
@@ -5539,6 +5833,7 @@ function Invoke-FastbootAutoRelock {
     Invoke-Fastboot -DevSerial $devSerial -ArgsList @("flash", "kernel_boot", $bootIn) | Out-Null
     Write-Info "正在将默认启动系统设为 Android..."
     Invoke-Fastboot -DevSerial $devSerial -ArgsList @("oem", "set-primary-boot", "android") | Out-Null
+    Write-FlashState -BackupDir $outDir -State "completed" -DevSerial $devSerial -DeviceSpec $TargetDevice.Spec -Slot $slot -Mode "fastboot"
     Write-Ok "尾随内核刷入完成且已设默认启动 Android！现在可以执行 fastboot continue 开机进入伪回锁系统。"
 }
 
@@ -6085,6 +6380,13 @@ try {
         $sel = Read-Host "请选择 [1-3]"
         if ($sel.Trim() -eq "2") { Invoke-RestoreStockMenu -Mode $conn.Mode -DevSerial $conn.Serial; Read-Host "按回车键退出"; exit 0 }
         if ($sel.Trim() -eq "3") { Invoke-FlashCustomAblXbl -DevSerial $conn.Serial; Read-Host "按回车键退出"; exit 0 }
+    }
+
+    # 防砖保护：若检测到该设备上次刷写异常中断 (flash_state.json = in_progress)，优先自动修复分区表！
+    if (Invoke-AutoRecoverInterruptedFlash -Connection $conn) {
+        Write-Host ""
+        Read-Host "防砖自动修复流程已结束，按回车键关闭窗口"
+        exit 0
     }
 
     # 默认直接全自动识别机型 -> 校验支持性 -> 询问是否刷入预置旧 abl/xbl -> 自动执行对应设备的伪回锁！
