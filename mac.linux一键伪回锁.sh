@@ -180,20 +180,25 @@ http_download() {
     local outfile="$2"
     local timeout_sec="${3:-60}"
     local range_spec="${4:-}"
+    local conn_timeout="${5:-15}"
     if command -v curl >/dev/null 2>&1; then
         if [ -n "$range_spec" ]; then
             local http_code
-            http_code="$(curl -fL --progress-bar --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time "$timeout_sec" -r "$range_spec" -w '%{http_code}' -A "pabl-fb-auto-relock/3.0.6" -o "$outfile" "$url" || true)"
+            http_code="$(curl -fL --progress-bar --connect-timeout "$conn_timeout" --speed-time 15 --speed-limit 4096 --max-time "$timeout_sec" -r "$range_spec" -w '%{http_code}' -A "pabl-fb-auto-relock/3.0.6" -o "$outfile" "$url" || true)"
             [ "$http_code" = "206" ]
             return $?
         fi
-        curl -fL --progress-bar --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time "$timeout_sec" -A "pabl-fb-auto-relock/3.0.6" -o "$outfile" "$url"
+        if [ "$conn_timeout" -le 8 ]; then
+            curl -fsSL --connect-timeout "$conn_timeout" --max-time "$timeout_sec" -A "pabl-fb-auto-relock/3.1" -o "$outfile" "$url" 2>/dev/null
+            return $?
+        fi
+        curl -fL --progress-bar --connect-timeout "$conn_timeout" --speed-time 15 --speed-limit 4096 --max-time "$timeout_sec" -A "pabl-fb-auto-relock/3.0.6" -o "$outfile" "$url"
         return $?
     fi
     python3 -c '
 import sys, urllib.request
 url, out, t, rng = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
-hdrs = {"User-Agent": "pabl-fb-auto-relock/3.0.6"}
+hdrs = {"User-Agent": "pabl-fb-auto-relock/3.1"}
 if rng: hdrs["Range"] = f"bytes={rng}"
 req = urllib.request.Request(url, headers=hdrs)
 with urllib.request.urlopen(req, timeout=t) as r, open(out, "wb") as f:
@@ -323,6 +328,24 @@ write_fallback_manifest() {
 EOF
 }
 
+MANIFEST_ONLINE_TS_FILE="$DOWNLOAD_DIR/.manifest_online_ts"
+NIGHTLY_ONLINE_TS_FILE="$DOWNLOAD_DIR/.nightly_online_ts"
+MANIFEST_CACHE_TTL_SEC=300
+
+is_online_cache_fresh() {
+    local data_file="$1"
+    local ts_file="$2"
+    [ -z "$OPT_MIRROR" ] || return 1
+    [ -f "$data_file" ] && [ -f "$ts_file" ] || return 1
+    local ts now age
+    ts="$(cat "$ts_file" 2>/dev/null || echo 0)"
+    now="$(date +%s 2>/dev/null || echo 0)"
+    case "$ts" in ''|*[!0-9]*) return 1 ;; esac
+    case "$now" in ''|*[!0-9]*) return 1 ;; esac
+    age=$((now - ts))
+    [ "$age" -ge 0 ] && [ "$age" -le "$MANIFEST_CACHE_TTL_SEC" ]
+}
+
 fetch_manifest() {
     local tmp="$MANIFEST_FILE.tmp"
     local urls=()
@@ -335,13 +358,13 @@ fetch_manifest() {
         "https://gh-proxy.com/$UPDATE_JSON_URL"
         "https://hk.gh-proxy.com/$UPDATE_JSON_URL"
     )
-    local u
+    local u ver
     for u in "${urls[@]}"; do
-        if http_download "$u" "$tmp" 15; then
-            if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "devices" in d and "version" in d' "$tmp" 2>/dev/null; then
+        if http_download "$u" "$tmp" 8 "" 5; then
+            ver="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert "devices" in d and "version" in d; print(d["version"])' "$tmp" 2>/dev/null || true)"
+            if [ -n "$ver" ]; then
                 mv "$tmp" "$MANIFEST_FILE"
-                local ver
-                ver="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$MANIFEST_FILE")"
+                date +%s > "$MANIFEST_ONLINE_TS_FILE" 2>/dev/null || true
                 MANIFEST_SOURCE="在线同步最新官方清单 ($ver)"
                 return 0
             fi
@@ -349,13 +372,15 @@ fetch_manifest() {
         rm -f "$tmp"
     done
 
-    if [ -f "$MANIFEST_FILE" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "devices" in d' "$MANIFEST_FILE" 2>/dev/null; then
-        local ver
-        ver="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version","unknown"))' "$MANIFEST_FILE")"
-        MANIFEST_SOURCE="本地缓存官方清单 ($ver)"
-        return 0
+    if [ -f "$MANIFEST_FILE" ]; then
+        ver="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert "devices" in d; print(d.get("version","unknown"))' "$MANIFEST_FILE" 2>/dev/null || true)"
+        if [ -n "$ver" ]; then
+            MANIFEST_SOURCE="本地缓存官方清单 ($ver)"
+            return 0
+        fi
     fi
     write_fallback_manifest
+    rm -f "$MANIFEST_ONLINE_TS_FILE"
     MANIFEST_SOURCE="内置兜底官方清单 (v3.0.0)"
 }
 
@@ -388,7 +413,7 @@ fetch_nightly_sums() {
     )
     local u ndate
     for u in "${urls[@]}"; do
-        if http_download "$u" "$tmp" 15; then
+        if http_download "$u" "$tmp" 8 "" 5; then
             ndate="$(python3 -c '
 import re, sys
 txt = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
@@ -397,6 +422,7 @@ print(max(dates) if dates else "")
 ' "$tmp" 2>/dev/null || true)"
             if [ -n "$ndate" ]; then
                 mv "$tmp" "$NIGHTLY_SUMS_FILE"
+                date +%s > "$NIGHTLY_ONLINE_TS_FILE" 2>/dev/null || true
                 MANIFEST_SOURCE="Nightly ($ndate) 优先 + $MANIFEST_SOURCE"
                 return 0
             fi
@@ -418,7 +444,57 @@ print(max(dates) if dates else "")
     fi
 
     write_fallback_nightly_sums
+    rm -f "$NIGHTLY_ONLINE_TS_FILE"
     MANIFEST_SOURCE="内置兜底Nightly (20261231) 优先 + $MANIFEST_SOURCE"
+}
+
+fetch_manifests_parallel() {
+    if is_online_cache_fresh "$MANIFEST_FILE" "$MANIFEST_ONLINE_TS_FILE" && \
+       is_online_cache_fresh "$NIGHTLY_SUMS_FILE" "$NIGHTLY_ONLINE_TS_FILE"; then
+        local cached_meta
+        cached_meta="$(python3 -c '
+import json, re, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "devices" in d and "version" in d
+txt = open(sys.argv[2], encoding="utf-8", errors="ignore").read()
+dates = re.findall(r"(?m)^\s*[0-9a-fA-F]{64}\s+\*?PABL-FB_[A-Z0-9]+_(\d{8})\.img\s*$", txt)
+if not dates: sys.exit(1)
+print(d["version"] + "\t" + max(dates))
+' "$MANIFEST_FILE" "$NIGHTLY_SUMS_FILE" 2>/dev/null || true)"
+        if [ -n "$cached_meta" ]; then
+            local c_ver c_ndate
+            c_ver="$(printf '%s' "$cached_meta" | cut -f1)"
+            c_ndate="$(printf '%s' "$cached_meta" | cut -f2)"
+            MANIFEST_SOURCE="Nightly ($c_ndate) [缓存] 优先 + 本地缓存官方清单 ($c_ver)"
+            return 0
+        fi
+    fi
+
+    info "正在并行同步官方清单与 Nightly 校验表..."
+    local m_src_file="$DOWNLOAD_DIR/.m_src.tmp"
+    local n_src_file="$DOWNLOAD_DIR/.n_src.tmp"
+    rm -f "$m_src_file" "$n_src_file"
+
+    (
+        fetch_manifest
+        printf '%s' "$MANIFEST_SOURCE" > "$m_src_file"
+    ) &
+    local pid_m=$!
+    (
+        MANIFEST_SOURCE=""
+        fetch_nightly_sums
+        printf '%s' "$MANIFEST_SOURCE" > "$n_src_file"
+    ) &
+    local pid_n=$!
+
+    wait "$pid_m" || true
+    wait "$pid_n" || true
+
+    local m_src n_src
+    m_src="$(cat "$m_src_file" 2>/dev/null || echo "内置兜底官方清单 (v3.0.0)")"
+    n_src="$(cat "$n_src_file" 2>/dev/null || echo "")"
+    rm -f "$m_src_file" "$n_src_file"
+    MANIFEST_SOURCE="${n_src}${m_src}"
 }
 
 download_with_fallback() {
@@ -564,15 +640,22 @@ show_banner_and_devices() {
     printf "【当前支持 NO_AVB 伪回锁的机型列表】 (%s)\n" "$MANIFEST_SOURCE"
     echo "--------------------------------------------------------------------------------"
     python3 -c '
-import json, subprocess, sys
-out = subprocess.check_output([sys.executable, sys.argv[1], "manifest-devices", sys.argv[2], "--nightly-sums", sys.argv[3]], text=True)
-data = json.loads(out)
-for i, d in enumerate(data["devices"], 1):
+import json, os, sys
+from pathlib import Path
+core_py = sys.argv[1]
+sys.path.insert(0, os.path.dirname(os.path.abspath(core_py)))
+import pabl_core
+data = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+nightly = pabl_core.load_nightly_sums(sys.argv[3])
+devices, pending = pabl_core.build_device_catalog(data, nightly)
+for i, d in enumerate(devices, 1):
     aliases = ", ".join(d["aliases"])
     ch_tag = "[OK][Nightly]" if d.get("channel") == "nightly" else "[OK]"
-    print(f"\033[1;32m  [{i}] {ch_tag} {d[\"display\"]}\033[0m")
-    print(f"\033[0;37m        档案: {d[\"spec\"]} | 版本: {d.get(\"version\",\"\")} | 识别代号: {aliases}\033[0m")
-pending = data.get("pending_devices", [])
+    disp = d["display"]
+    spec = d["spec"]
+    ver = d.get("version", "")
+    print(f"\033[1;32m  [{i}] {ch_tag} {disp}\033[0m")
+    print(f"\033[0;37m        档案: {spec} | 版本: {ver} | 识别代号: {aliases}\033[0m")
 if pending:
     print("--------------------------------------------------------------------------------")
     print("\033[1;36m【上游待合入/待发版机型(合入 Nightly 或正式版后自动解锁)】(发版前也可配 --local-img 导入自建镜像)\033[0m")
@@ -581,8 +664,10 @@ if pending:
         tag = "[社区预留]" if is_comm else "[PR待合入/本地镜像]"
         clr = "\033[1;33m" if is_comm else "\033[1;36m"
         aliases = ", ".join(p["aliases"])
-        print(f"{clr}  [-] {tag} {p[\"display\"]}\033[0m")
-        print(f"\033[0;37m        档案: {p[\"spec\"]} | 识别代号: {aliases}\033[0m")
+        pdisp = p["display"]
+        pspec = p["spec"]
+        print(f"{clr}  [-] {tag} {pdisp}\033[0m")
+        print(f"\033[0;37m        档案: {pspec} | 识别代号: {aliases}\033[0m")
 ' "$CORE_PY" "$MANIFEST_FILE" "$NIGHTLY_SUMS_FILE"
     echo "--------------------------------------------------------------------------------"
     printf "${C_YELLOW}  [!] [不支持] 不支持伪回锁: Xiaomi 12S (sm8475/xiaomi-mayfly) —— 官方仅支持 AVB2 透传${C_RESET}\n"
@@ -2686,8 +2771,7 @@ main() {
         [ -f "$OPT_LOCAL_IMG" ] || die "参数 --local-img 指定的本地镜像不存在: $OPT_LOCAL_IMG"
     fi
     check_base_deps
-    fetch_manifest
-    fetch_nightly_sums
+    fetch_manifests_parallel
     show_banner_and_devices
     ensure_platform_tools
     wait_for_device

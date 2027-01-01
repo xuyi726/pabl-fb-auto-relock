@@ -43,6 +43,7 @@ try {
         $proto = $proto -bor [Net.SecurityProtocolType]::Tls13
     }
     [Net.ServicePointManager]::SecurityProtocol = $proto
+    [Net.ServicePointManager]::DefaultConnectionLimit = 16
 } catch {}
 
 function Set-ScriptWindowTitle {
@@ -2992,8 +2993,10 @@ namespace PablAutoRelock
 }
 '@
 
-if (-not ("PablAutoRelock.GptEngine" -as [type])) {
-    Add-Type -TypeDefinition $PablCSharpCode -Language CSharp
+function Ensure-PablCoreEngine {
+    if (-not ("PablAutoRelock.GptEngine" -as [type])) {
+        Add-Type -TypeDefinition $PablCSharpCode -Language CSharp
+    }
 }
 
 # ==============================================================================
@@ -3547,6 +3550,189 @@ function Get-NightlyProductTag {
     $leaf = ($Spec -split "/")[-1]
     $parts = $leaf -split "-"
     return $parts[$parts.Length - 1].ToUpperInvariant()
+}
+
+function Test-CacheFileFresh {
+    param([string]$Path, [int]$MaxAgeSec = 300)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    try {
+        $age = ([DateTime]::UtcNow - (Get-Item -LiteralPath $Path).LastWriteTimeUtc).TotalSeconds
+        return ($age -ge 0 -and $age -le $MaxAgeSec)
+    } catch {
+        return $false
+    }
+}
+
+function Fetch-ManifestsPair {
+    param(
+        [int]$CacheTtlSec = 300,
+        [int]$TimeoutMs = 4500,
+        [int]$StaggerMs = 500
+    )
+    $mCachePath = Join-Path $DownloadDir "update_latest.json"
+    $nCachePath = Join-Path $DownloadDir "nightly_sha256sums.txt"
+
+    $mObj = $null
+    $mSrc = ""
+    $nParsed = $null
+    $nLabel = ""
+
+    $useCache = [string]::IsNullOrWhiteSpace($MirrorPrefix)
+    if ($useCache -and (Test-CacheFileFresh -Path $mCachePath -MaxAgeSec $CacheTtlSec) -and (Test-CacheFileFresh -Path $nCachePath -MaxAgeSec $CacheTtlSec)) {
+        try {
+            $tmpM = [System.IO.File]::ReadAllText($mCachePath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            $tmpN = Parse-NightlySha256Sums -Text ([System.IO.File]::ReadAllText($nCachePath, [System.Text.Encoding]::UTF8))
+            if ($tmpM -and $tmpM.devices -and $tmpM.version -and $tmpN.Images.Count -gt 0) {
+                return @{
+                    Official = @{ Manifest = $tmpM; Source = "本地缓存官方清单 ($($tmpM.version))" }
+                    Nightly  = @{ Data = $tmpN; Label = "Nightly ($($tmpN.Date)) [缓存]" }
+                }
+            }
+        } catch {}
+    }
+
+    Write-Host "[*] 正在并行同步官方清单与 Nightly 校验表..." -ForegroundColor Cyan
+
+    $uCands = [string[]](Get-MirrorCandidates -Url $UpdateJsonUrl)
+    $nCands = [string[]](Get-MirrorCandidates -Url $NightlySumsUrl)
+    $feeds = @{
+        m = @{ Urls = $uCands; NextIdx = 0; Done = $false; Text = $null; Obj = $null; Active = (New-Object System.Collections.Generic.List[object]) }
+        n = @{ Urls = $nCands; NextIdx = 0; Done = $false; Text = $null; Obj = $null; Active = (New-Object System.Collections.Generic.List[object]) }
+    }
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        while (-not ($feeds.m.Done -and $feeds.n.Done)) {
+            $nowMs = $sw.ElapsedMilliseconds
+
+            # 按错峰间隔 (staggerMs) 为尚未成功的源并发拉起下一镜像节点
+            foreach ($key in @("m", "n")) {
+                $f = $feeds[$key]
+                if ($f.Done) { continue }
+                if ($f.NextIdx -lt $f.Urls.Length -and $nowMs -ge ([long]$f.NextIdx * $StaggerMs)) {
+                    $u = $f.Urls[$f.NextIdx]
+                    $f.NextIdx++
+                    try {
+                        $wc = New-Object System.Net.WebClient
+                        $wc.Headers["User-Agent"] = "pabl-fb-auto-relock/3.1"
+                        $tk = $wc.DownloadDataTaskAsync([Uri]$u)
+                        $f.Active.Add([PSCustomObject]@{ Url = $u; Wc = $wc; Task = $tk; StartMs = $nowMs })
+                    } catch {}
+                }
+            }
+
+            $waitTasks = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
+            foreach ($key in @("m", "n")) {
+                $f = $feeds[$key]
+                if ($f.Done) { continue }
+                for ($i = $f.Active.Count - 1; $i -ge 0; $i--) {
+                    $item = $f.Active[$i]
+                    if ($item.Task.IsCompleted) {
+                        $f.Active.RemoveAt($i)
+                        if ($item.Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+                            try {
+                                $bytes = $item.Task.Result
+                                if ($bytes -and $bytes.Length -gt 0 -and $bytes.Length -le 1048576) {
+                                    $txt = [System.Text.Encoding]::UTF8.GetString($bytes)
+                                    if ($key -eq "m" -and $txt.IndexOf('"devices"', [StringComparison]::Ordinal) -ge 0) {
+                                        $obj = $txt | ConvertFrom-Json
+                                        if ($obj -and $obj.devices -and $obj.version) {
+                                            $f.Text = $txt
+                                            $f.Obj = $obj
+                                            $f.Done = $true
+                                            foreach ($other in $f.Active) {
+                                                try { $other.Wc.CancelAsync(); $other.Wc.Dispose() } catch {}
+                                            }
+                                            $f.Active.Clear()
+                                            try { $item.Wc.Dispose() } catch {}
+                                            break
+                                        }
+                                    } elseif ($key -eq "n" -and $txt.IndexOf('PABL-FB_', [StringComparison]::Ordinal) -ge 0) {
+                                        $parsed = Parse-NightlySha256Sums -Text $txt
+                                        if ($parsed.Images.Count -gt 0) {
+                                            $f.Text = $txt
+                                            $f.Obj = $parsed
+                                            $f.Done = $true
+                                            foreach ($other in $f.Active) {
+                                                try { $other.Wc.CancelAsync(); $other.Wc.Dispose() } catch {}
+                                            }
+                                            $f.Active.Clear()
+                                            try { $item.Wc.Dispose() } catch {}
+                                            break
+                                        }
+                                    }
+                                }
+                            } catch {}
+                        }
+                        try { $item.Wc.Dispose() } catch {}
+                    } elseif (($sw.ElapsedMilliseconds - $item.StartMs) -ge $TimeoutMs) {
+                        $f.Active.RemoveAt($i)
+                        try { $item.Wc.CancelAsync(); $item.Wc.Dispose() } catch {}
+                    } else {
+                        $waitTasks.Add($item.Task)
+                    }
+                }
+                if (-not $f.Done -and $f.NextIdx -ge $f.Urls.Length -and $f.Active.Count -eq 0) {
+                    $f.Done = $true
+                }
+            }
+
+            if ($feeds.m.Done -and $feeds.n.Done) { break }
+            if ($waitTasks.Count -gt 0) {
+                try { [void][System.Threading.Tasks.Task]::WaitAny($waitTasks.ToArray(), 50) } catch {}
+            } else {
+                Start-Sleep -Milliseconds 30
+            }
+        }
+    } finally {
+        foreach ($key in @("m", "n")) {
+            foreach ($item in $feeds[$key].Active) {
+                try { $item.Wc.CancelAsync(); $item.Wc.Dispose() } catch {}
+            }
+            $feeds[$key].Active.Clear()
+        }
+    }
+
+    if ($null -ne $feeds.m.Obj) {
+        try { [System.IO.File]::WriteAllText($mCachePath, $feeds.m.Text, [System.Text.UTF8Encoding]::new($false)) } catch {}
+        $mObj = $feeds.m.Obj
+        $mSrc = "在线同步官方清单 ($($mObj.version))"
+    } elseif (Test-Path -LiteralPath $mCachePath) {
+        try {
+            $obj = [System.IO.File]::ReadAllText($mCachePath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($obj -and $obj.devices) {
+                $mObj = $obj
+                $mSrc = "本地缓存官方清单 ($($obj.version))"
+            }
+        } catch {}
+    }
+    if ($null -eq $mObj) {
+        $mObj = $FallbackManifestJson | ConvertFrom-Json
+        $mSrc = "内置兜底官方清单 (v3.0.0)"
+    }
+
+    if ($null -ne $feeds.n.Obj) {
+        try { [System.IO.File]::WriteAllText($nCachePath, $feeds.n.Text, [System.Text.UTF8Encoding]::new($false)) } catch {}
+        $nParsed = $feeds.n.Obj
+        $nLabel = "Nightly ($($nParsed.Date))"
+    } elseif (Test-Path -LiteralPath $nCachePath) {
+        try {
+            $parsed = Parse-NightlySha256Sums -Text ([System.IO.File]::ReadAllText($nCachePath, [System.Text.Encoding]::UTF8))
+            if ($parsed.Images.Count -gt 0) {
+                $nParsed = $parsed
+                $nLabel = "本地缓存Nightly ($($parsed.Date))"
+            }
+        } catch {}
+    }
+    if ($null -eq $nParsed) {
+        $nParsed = Parse-NightlySha256Sums -Text $FallbackNightlySumsText
+        $nLabel = "内置兜底Nightly ($($nParsed.Date))"
+    }
+
+    return @{
+        Official = @{ Manifest = $mObj; Source = $mSrc }
+        Nightly  = @{ Data = $nParsed; Label = $nLabel }
+    }
 }
 
 function Fetch-NightlyManifest {
@@ -6341,9 +6527,10 @@ try {
         }
     }
 
-    $mInfo = Fetch-OfficialManifest
+    $pairInfo = Fetch-ManifestsPair
+    $mInfo = $pairInfo.Official
     $manifest = $mInfo.Manifest
-    $nInfo = Fetch-NightlyManifest -Manifest $manifest
+    $nInfo = $pairInfo.Nightly
     $nightlyData = $nInfo.Data
     $manifestSourceDisplay = if (-not [string]::IsNullOrWhiteSpace($nInfo.Label)) { "$($nInfo.Label) 优先 + $($mInfo.Source)" } else { $mInfo.Source }
     $supportedList = Get-SupportedNoAvbDevices -Manifest $manifest -NightlyData $nightlyData
@@ -6356,6 +6543,7 @@ try {
     }
 
     $conn = Wait-ForConnectedDevice
+    Ensure-PablCoreEngine
 
     if ($Restore) {
         Invoke-RestoreStockMenu -Mode $conn.Mode -DevSerial $conn.Serial

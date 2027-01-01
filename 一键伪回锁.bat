@@ -15,19 +15,24 @@ if not exist "%PS_SCRIPT%" (
     exit /b 1
 )
 
-where powershell.exe >nul 2>&1
-if errorlevel 1 (
-    where pwsh.exe >nul 2>&1
-    if errorlevel 1 (
-        echo.
-        echo [错误] 当前 Windows 系统未检测到 PowerShell，无法运行脚本。
-        echo.
-        pause
-        exit /b 1
-    )
-    set "PS_EXE=pwsh.exe"
+set "PS_EXE="
+if exist "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" (
+    set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 ) else (
-    set "PS_EXE=powershell.exe"
+    where powershell.exe >nul 2>&1
+    if not errorlevel 1 (
+        set "PS_EXE=powershell.exe"
+    ) else (
+        where pwsh.exe >nul 2>&1
+        if errorlevel 1 (
+            echo.
+            echo [错误] 当前 Windows 系统未检测到 PowerShell，无法运行脚本。
+            echo.
+            pause
+            exit /b 1
+        )
+        set "PS_EXE=pwsh.exe"
+    )
 )
 
 "%PS_EXE%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" %*
