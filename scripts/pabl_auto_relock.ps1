@@ -946,6 +946,15 @@ namespace PablAutoRelock
                 && e.LastLba == gpt.LastUsableLba;
         }
 
+        private static bool IsZeroTypeLastPartiPlaceholder(GptEntry e, GptImage gpt)
+        {
+            return e.Name == "last_parti"
+                && CryptoHelper.IsAllZero(e.TypeGuid, 0, 16)
+                && e.FirstLba >= gpt.FirstUsableLba
+                && e.FirstLba <= e.LastLba
+                && e.LastLba == gpt.LastUsableLba;
+        }
+
         public static GptVerifyResult Verify(GptImage gpt, string expectLayout, string expectSlot)
         {
             GptVerifyResult r = new GptVerifyResult();
@@ -997,6 +1006,13 @@ namespace PablAutoRelock
                 if (IsUnexpandedLastParti(e, gpt))
                 {
                     r.Warnings.Add("存在未展开的产线占位分区 last_parti。");
+                    continue;
+                }
+                if (IsZeroTypeLastPartiPlaceholder(e, gpt))
+                {
+                    r.Warnings.Add(string.Format(
+                        "检测到 TypeGUID 全零的高通/小米尾区占位项 last_parti [{0}..{1}]（按 UEFI GPT 规范未启用），已原样保留并排除重叠检查。",
+                        e.FirstLba, e.LastLba));
                     continue;
                 }
                 if (e.FirstLba > e.LastLba)

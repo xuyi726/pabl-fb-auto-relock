@@ -574,6 +574,16 @@ def is_unexpanded_last_parti(e: GptEntry, gpt: GptImage) -> bool:
     )
 
 
+def is_zero_type_last_parti_placeholder(e: GptEntry, gpt: GptImage) -> bool:
+    return (
+        e.name == "last_parti"
+        and e.type_guid == b"\x00" * 16
+        and e.first_lba >= gpt.first_usable_lba
+        and e.first_lba <= e.last_lba
+        and e.last_lba == gpt.last_usable_lba
+    )
+
+
 def verify_gpt(gpt: GptImage, expect_layout: str = "any", expect_slot: str = "any") -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -610,6 +620,11 @@ def verify_gpt(gpt: GptImage, expect_layout: str = "any", expect_slot: str = "an
             seen[e.name] = e.index
         if is_unexpanded_last_parti(e, gpt):
             warnings.append("存在未展开的产线占位分区 last_parti。")
+            continue
+        if is_zero_type_last_parti_placeholder(e, gpt):
+            warnings.append(
+                f"检测到 TypeGUID 全零的高通/小米尾区占位项 last_parti [{e.first_lba}..{e.last_lba}]（按 UEFI GPT 规范未启用），已原样保留并排除重叠检查。"
+            )
             continue
         if e.first_lba > e.last_lba:
             errors.append(f"分区 '{e.name}' first_lba > last_lba。")
