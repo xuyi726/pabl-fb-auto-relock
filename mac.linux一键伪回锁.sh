@@ -1356,6 +1356,75 @@ write_block_verified() {
     return 0
 }
 
+resolve_misc_part() {
+    local out
+    out="$(adb_sh "$CONN_SERIAL" "$USE_SU" 'for c in /dev/block/by-name/misc /dev/block/bootdevice/by-name/misc /dev/block/platform/soc/1d84000.ufshc/by-name/misc /dev/block/platform/soc/*/by-name/misc; do if [ -e "$c" ]; then p=$(readlink -f "$c" 2>/dev/null || echo "$c"); if [ -b "$p" ]; then sz=$(blockdev --getsize64 "$p" 2>/dev/null || echo 0); echo "$p|$sz"; break; fi; fi; done' 2>/dev/null | grep -E '^/dev/.+\|[0-9]+$' | head -n 1 || true)"
+    [ -n "$out" ] || return 1
+    local p="${out%%|*}" sz="${out##*|}"
+    [ "$sz" -ge 8192 ] 2>/dev/null || return 1
+    printf '%s|%s\n' "$p" "$sz"
+}
+
+MISC_AUTO_OK=0
+MISC_LICENSE_ACC="false"
+
+set_misc_primary_boot_android() {
+    local bak_dir="$1" dry_only="${2:-0}"
+    MISC_AUTO_OK=0
+    MISC_LICENSE_ACC="false"
+    local minfo
+    if ! minfo="$(resolve_misc_part)"; then
+        warn "未探测到可用的 misc 块设备（或容量小于 8 KiB），已跳过自动切换 Primary Boot OS。"
+        return 0
+    fi
+    local mblk="${minfo%%|*}"
+    local m_orig="$bak_dir/misc_lba1_orig.bin"
+    local m_new="$bak_dir/misc_lba1_android.bin"
+    local rtmp="/data/local/tmp/pabl_misc_$$.bin"
+    if ! adb_sh "$CONN_SERIAL" "$USE_SU" "dd if='$mblk' of='$rtmp' bs=4096 skip=1 count=1 2>/dev/null && chmod 0644 '$rtmp'" >/dev/null || \
+       ! adb_run "$CONN_SERIAL" pull "$rtmp" "$m_orig" >/dev/null; then
+        adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
+        warn "读取 misc+0x1000 失败（已跳过自动切换，不影响已刷入的 boot/GPT）。"
+        return 0
+    fi
+    adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
+    local pjson pok pchanged paction p_in_sha p_out_sha perr
+    pjson="$(python3 "$CORE_PY" patch-misc-primary-boot --input "$m_orig" --out "$m_new")"
+    pok="$(json_get "$pjson" "ok")"
+    pchanged="$(json_get "$pjson" "changed")"
+    paction="$(json_get "$pjson" "action")"
+    MISC_LICENSE_ACC="$(json_get "$pjson" "license_accepted")"
+    if [ "$pok" != "true" ]; then
+        perr="$(json_get "$pjson" "error")"
+        warn "已安全跳过自动切换 Primary Boot OS: $perr"
+        return 0
+    fi
+    if [ "$pchanged" != "true" ]; then
+        MISC_AUTO_OK=1
+        ok "misc+0x1000 默认启动系统 (Primary Boot OS) 已是 Android (Trailing Boot)，无需重复写入！"
+        return 0
+    fi
+    if [ "$dry_only" = "1" ]; then
+        MISC_AUTO_OK=1
+        ok "[DryRun] misc+0x1000 配置块演练生成并自检通过（$paction，license_accepted=$MISC_LICENSE_ACC，未写入手机）！"
+        return 0
+    fi
+    p_in_sha="$(json_get "$pjson" "input_sha256")"
+    p_out_sha="$(json_get "$pjson" "output_sha256")"
+    if write_block_verified "$m_new" "$mblk" 4096 1 "$p_out_sha"; then
+        MISC_AUTO_OK=1
+        ok "已自动将 Primary Boot OS 切换为 Android (Trailing Boot)！(misc+0x1000 4 KiB RMW + 回读 SHA-256 校验通过，原块已备份至 misc_lba1_orig.bin)"
+    else
+        warn "写入 misc+0x1000 失败，正在尝试自动恢复原厂 misc_lba1_orig.bin（不回滚已校验通过的 boot/GPT）..."
+        if write_block_verified "$m_orig" "$mblk" 4096 1 "$p_in_sha"; then
+            ok "misc_lba1_orig.bin 已自动恢复并通过回读校验。"
+        else
+            warn "misc+0x1000 恢复未确认成功（不影响进入 PABL-FB，可在 PABL Settings 手动设置）。"
+        fi
+    fi
+    return 0
+}
+
 # ==============================================================================
 # 6. 模式 A：ADB Root 全自动一键伪回锁
 # ==============================================================================
@@ -1377,7 +1446,7 @@ run_adb_auto_relock() {
     LOG_FILE="$bak_dir/run.log"
     log_line "Start ADB Auto-Relock for $TARGET_SPEC on $CONN_SERIAL"
 
-    info "步骤 [1/7] 正在探测 LUN4 块设备并读取实时主/备 GPT4..."
+    info "步骤 [1/8] 正在探测 LUN4 块设备并读取实时主/备 GPT4..."
     discover_lun4_disk
     extract_live_gpt "$gpt_live"
 
@@ -1401,7 +1470,7 @@ run_adb_auto_relock() {
     write_rescue_guide "$bak_dir" "$live_slot" "$TARGET_DISPLAY"
     info "已生成专属救援文档: $bak_dir/失败救援指南.txt"
 
-    info "步骤 [2/7] 正在完整备份关键分区至本地安全目录..."
+    info "步骤 [2/8] 正在完整备份关键分区至本地安全目录..."
     local boot_info boot_blk boot_bytes
     boot_info="$(resolve_part_block "boot_${live_slot}")"
     [ -n "$boot_info" ] || die "无法定位当前活动槽位分区 boot_${live_slot}。"
@@ -1472,7 +1541,7 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
 
     local pabl_local val_json
     if [ -n "$TARGET_LOCAL_IMG" ]; then
-        info "步骤 [3/7] 使用本地自建 PABL-FB 镜像并执行严格格式与设备标识校验..."
+        info "步骤 [3/8] 使用本地自建 PABL-FB 镜像并执行严格格式与设备标识校验..."
         [ -f "$TARGET_LOCAL_IMG" ] || die "本地 PABL-FB 镜像文件不存在: $TARGET_LOCAL_IMG"
         pabl_local="$TARGET_LOCAL_IMG"
         val_json="$(python3 "$CORE_PY" validate-pabl "$pabl_local" --expected-device "$TARGET_SPEC")"
@@ -1481,7 +1550,7 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
         local_sha="$(json_get "$val_json" "sha256")"
         ok "本地自建 PABL-FB 镜像校验通过！(SHA-256=${local_sha:0:16}... | UEFI ARMd/_FVH [OK] | pabl_fb.device=$(json_get "$val_json" "device_spec") [OK])"
     else
-        info "步骤 [3/7] 正在从 GitHub Release 获取最新固件 ($TARGET_VERSION)..."
+        info "步骤 [3/8] 正在从 GitHub Release 获取最新固件 ($TARGET_VERSION)..."
         local img_name active_sha dl_ok=0
         img_name="${TARGET_IMG_NAME:-$(basename "$TARGET_IMG_URL")}"
         pabl_local="$DOWNLOAD_DIR/$img_name"
@@ -1553,7 +1622,7 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
         fi
     fi
 
-    info "步骤 [4/7] 正在构建并验证目标 boot_${live_slot} 镜像..."
+    info "步骤 [4/8] 正在构建并验证目标 boot_${live_slot} 镜像..."
     local packed_boot="$work_dir/boot_${live_slot}_packed.img"
     local pack_json
     if [ "$is_pabl" = "true" ] && [ "$has_pabt" = "true" ]; then
@@ -1589,10 +1658,12 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
     else
         echo "  2) LUN4 GPT ($LUN4_DISK) : 已是 $live_layout，无需改写"
     fi
+    echo "  3) misc+0x1000 : 自动将 Primary Boot OS 切换为 Android (Trailing Boot)（4 KiB RMW + 回读校验，保留协议确认状态）"
     echo "  原厂备份 : $bak_dir"
     printf "${C_CYAN}========================================================================${C_RESET}\n"
 
     if [ "$OPT_DRY_RUN" -eq 1 ]; then
+        set_misc_primary_boot_android "$bak_dir" 1
         ok "[DryRun 模拟演练模式] 所有校验与镜像生成已完成，未向手机写入任何字节！"
         return 0
     fi
@@ -1600,7 +1671,7 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
     warn "3 秒后自动开始原子写盘（全程请勿拔线！按 Ctrl+C 可立即取消）..."
     sleep 1; echo "  倒计时: 2 ..."; sleep 1; echo "  倒计时: 1 ..."; sleep 1
 
-    info "步骤 [5/7] 正在写入 boot_${live_slot} 并执行全量回读 SHA-256 校验..."
+    info "步骤 [5/8] 正在写入 boot_${live_slot} 并执行全量回读 SHA-256 校验..."
     DEVICE_MODIFIED=1
     if ! write_block_verified "$packed_boot" "$boot_blk" 4096 0 "$packed_sha"; then
         warn "boot_${live_slot} 写入/回读失败！此时 LUN4 GPT 一字节未动，正在自动回滚还原原厂 boot..."
@@ -1615,7 +1686,7 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
     ok "boot_${live_slot} 写盘及全量回读 SHA-256 校验 100% 通过！"
 
     if [ "$gpt_changed" = "true" ]; then
-        info "步骤 [6/7] 正在写入零空洞更名 LUN4 GPT（先备表、后主表，逐表回读校验）..."
+        info "步骤 [6/8] 正在写入零空洞更名 LUN4 GPT（先备表、后主表，逐表回读校验）..."
         local p_tgt b_tgt p_sha b_sha bak_orig_sha main_orig_sha
         p_tgt="$(json_get "$gpt_json" "primary_target_path")"
         b_tgt="$(json_get "$gpt_json" "backup_target_path")"
@@ -1639,10 +1710,13 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
         fi
         ok "LUN4 主/备 GPT 写盘及回读校验全部通过！"
     else
-        info "步骤 [6/7] LUN4 GPT 已是零空洞更名布局，跳过写入。"
+        info "步骤 [6/8] LUN4 GPT 已是零空洞更名布局，跳过写入。"
     fi
 
-    info "步骤 [7/7] 推送配套 OTA Bridge 模块到手机..."
+    info "步骤 [7/8] 正在自动将 PABL Settings -> Primary Boot OS 切换为 Android (Trailing Boot)..."
+    set_misc_primary_boot_android "$bak_dir" 0
+
+    info "步骤 [8/8] 推送配套 OTA Bridge 模块到手机..."
     if [ -n "$ota_local" ] && [ -f "$ota_local" ]; then
         if adb_run "$CONN_SERIAL" push "$ota_local" "/sdcard/Download/pabl_ota_bridge.zip" >/dev/null 2>&1; then
             ok "已推送至手机: /sdcard/Download/pabl_ota_bridge.zip"
@@ -1656,10 +1730,21 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
     printf "${C_GREEN}伪回锁刷入全部完成，且所有分区均已通过全量回读 SHA-256 校验！${C_RESET}\n"
     printf "${C_GREEN}================================================================================${C_RESET}\n"
     echo "【接下来只需 3 步即可进入伪回锁 Android 系统】"
-    echo "  1. 重启后手机将首次进入 PABL-FB 界面，并弹出原作者的非商业许可协议（等待 10 秒后按电源键同意）。"
-    echo "  2. 本脚本已为你打包好【无损尾随原厂内核】，无需再手动刷 kernel_boot！"
-    echo "     在 PABL-FB 主界面进入『PABL 设置』-> 将『默认启动系统 (Primary Boot OS)』"
-    echo "     切换为『Android (Trailing Boot)』，再返回选中『START』即可正常开机！"
+    if [ "$MISC_AUTO_OK" -eq 1 ]; then
+        if [ "$MISC_LICENSE_ACC" = "true" ]; then
+            echo "  1. 脚本已自动将『默认启动系统 (Primary Boot OS)』切换为『Android (Trailing Boot)』，且本机已同意过协议。"
+            echo "  2. 重启后无需任何手动操作，手机将直接自动引导进入伪回锁 Android 系统！"
+        else
+            echo "  1. 重启后手机将首次进入 PABL-FB 界面，并弹出原作者的非商业许可协议（等待 10 秒后按电源键同意）。"
+            echo "  2. 脚本已自动为你打包【无损尾随原厂内核】，并已自动将『默认启动系统 (Primary Boot OS)』切换为『Android (Trailing Boot)』！"
+            echo "     同意协议后无需再进『PABL 设置』手动切换，将自动直接引导进入伪回锁 Android 系统！"
+        fi
+    else
+        echo "  1. 重启后手机将首次进入 PABL-FB 界面，并弹出原作者的非商业许可协议（等待 10 秒后按电源键同意）。"
+        echo "  2. 本脚本已为你打包好【无损尾随原厂内核】，无需再手动刷 kernel_boot！"
+        echo "     （本次未能自动写入 misc+0x1000）请在 PABL-FB 主界面进入『PABL 设置』-> 将『默认启动系统 (Primary Boot OS)』"
+        echo "     切换为『Android (Trailing Boot)』，再返回选中『START』即可正常开机！"
+    fi
     echo "  3. 进入 Android 后，在 KernelSU / SukiSU / APatch 安装手机里的"
     echo "     /sdcard/Download/pabl_ota_bridge.zip 官方 OTA Bridge 模块，以支持后续 OTA！"
     echo ""

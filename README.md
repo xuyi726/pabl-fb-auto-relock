@@ -67,11 +67,10 @@
 ### Windows 电脑（无需安装 Python）
 1. 下载并**完整解压**本仓库压缩包（不要直接在压缩包内双击，也不要只单独复制 `.bat`）。
 2. 手机开启 USB 调试连接电脑，双击 **`一键伪回锁.bat`**。
-3. 脚本自动展示支持机型、自动识别设备、备份、下载官方固件校验、打包无损尾随内核、修补 GPT4 并回读校验，还会自动推送官方 `pabl_ota_bridge.zip` 到手机 `/sdcard/Download/`。
+3. 脚本自动展示支持机型、自动识别设备、备份、下载官方固件校验、打包无损尾随内核、修补 GPT4 并回读校验，还会**自动通过 `misc+0x1000` 4 KiB RMW 将 `PABL Settings -> Primary Boot OS` 切换为 `Android (Trailing Boot)`**（回读校验并备份 `misc_lba1_orig.bin`，严格保留原作者许可协议确认状态不越权跳过），并自动推送官方 `pabl_ota_bridge.zip` 到手机 `/sdcard/Download/`。
 4. 重启进入 PABL-FB 首次启动界面：
    - 等待 10 秒倒计时，按电源键同意原作者非商业许可协议；
-   - 进入 `PABL 设置 (PABL Settings)` -> 将 `默认启动系统 (Primary Boot OS)` 切换为 `Android (Trailing Boot)`；
-   - 返回选中 `START` 即可进入伪回锁 Android 系统！
+   - **同意协议后无需再进 `PABL 设置` 手动切换启动项**，手机将自动直接引导进入伪回锁 Android 系统（若因异常未能自动写入 `misc+0x1000`，脚本会提示手动进入 `PABL 设置 -> Primary Boot OS` 切换为 `Android (Trailing Boot)`）；
    - 进入系统后打开 KernelSU / SukiSU / APatch 安装 `/sdcard/Download/pabl_ota_bridge.zip` 即可支持后续 OTA 更新。
 
 常用高级参数（在命令行中调用）：

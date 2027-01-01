@@ -1010,7 +1010,15 @@ namespace PablAutoRelock
             for (int i = 1; i < ranges.Count; i++)
             {
                 if (ranges[i].FirstLba <= ranges[i - 1].LastLba)
-                    r.Errors.Add("分区 LBA 重叠: " + ranges[i - 1].Name + " 与 " + ranges[i].Name);
+                {
+                    string zPrev = CryptoHelper.IsAllZero(ranges[i - 1].TypeGuid, 0, 16) ? "zero" : "nonzero";
+                    string zCur  = CryptoHelper.IsAllZero(ranges[i].TypeGuid, 0, 16) ? "zero" : "nonzero";
+                    r.Errors.Add(string.Format(
+                        "分区 LBA 重叠: {0} [{1}..{2}, type={3}] 与 {4} [{5}..{6}, type={7}] (usable=[{8}..{9}])",
+                        ranges[i - 1].Name, ranges[i - 1].FirstLba, ranges[i - 1].LastLba, zPrev,
+                        ranges[i].Name, ranges[i].FirstLba, ranges[i].LastLba, zCur,
+                        gpt.FirstUsableLba, gpt.LastUsableLba));
+                }
             }
 
             string actSlot, actSrc;
@@ -2817,6 +2825,152 @@ namespace PablAutoRelock
                 err = ex.Message;
                 return false;
             }
+        }
+    }
+
+    public sealed class MiscCfgPatchResult
+    {
+        public bool Ok;
+        public bool Changed;
+        public string Action;
+        public int PrevPrimary;
+        public bool LicenseAccepted;
+        public byte[] OutputBlock;
+        public string InputSha256;
+        public string OutputSha256;
+        public string Error;
+    }
+
+    public static class MiscCfgEngine
+    {
+        public const int BlockSize = 4096;
+        public const int StructSize = 32;
+        public const uint MagicPabl = 0x4C424150u; // 'PABL'
+        public const ushort VersionV1 = 1;
+        public const byte PrimaryBootAndroid = 2;
+
+        public static MiscCfgPatchResult PatchPrimaryBootAndroid(byte[] lba1In)
+        {
+            MiscCfgPatchResult r = new MiscCfgPatchResult();
+            r.Ok = false;
+            r.Changed = false;
+            r.Action = "";
+            r.PrevPrimary = -1;
+            r.LicenseAccepted = false;
+            r.Error = "";
+
+            if (lba1In == null || lba1In.Length != BlockSize)
+            {
+                r.Action = "invalid-size";
+                r.Error = string.Format("misc LBA1 尺寸异常（期望 4096 字节，实际 {0} 字节）。", lba1In == null ? 0 : lba1In.Length);
+                return r;
+            }
+
+            r.InputSha256 = CryptoHelper.Sha256Bytes(lba1In);
+            byte[] buf = new byte[BlockSize];
+            Buffer.BlockCopy(lba1In, 0, buf, 0, BlockSize);
+
+            uint magic = CryptoHelper.ReadLe32(buf, 0);
+            ushort ver = (ushort)(buf[4] | (buf[5] << 8));
+            uint storedCrc = CryptoHelper.ReadLe32(buf, 28);
+            uint calcCrc = CryptoHelper.Crc32Update(0u, buf, 0, 28);
+            bool headZero = CryptoHelper.IsAllZero(buf, 0, StructSize);
+
+            if (magic == MagicPabl)
+            {
+                if (ver != VersionV1)
+                {
+                    r.Action = "skip-unsupported-version";
+                    r.Error = string.Format("检测到未知版本的 PABL misc 配置 (version={0})，为安全起见未修改。", ver);
+                    return r;
+                }
+                if (calcCrc == storedCrc)
+                {
+                    r.PrevPrimary = buf[6];
+                    r.LicenseAccepted = (buf[14] != 0);
+                    if (buf[6] == PrimaryBootAndroid)
+                    {
+                        r.Ok = true;
+                        r.Changed = false;
+                        r.Action = "already-android";
+                        r.OutputBlock = buf;
+                        r.OutputSha256 = r.InputSha256;
+                        return r;
+                    }
+                    // 仅修改 PrimaryBootEsp (+6)，严格保留其余全部字段（包括 LicenseTermsAccepted (+14) 等）
+                    buf[6] = PrimaryBootAndroid;
+                    uint newCrc = CryptoHelper.Crc32Update(0u, buf, 0, 28);
+                    CryptoHelper.WriteLe32(buf, 28, newCrc);
+                    r.Action = "updated-existing";
+                }
+                else
+                {
+                    // 魔数匹配 v1 但 CRC 损坏，按上游逻辑清零前 32 字节重建（LicenseTermsAccepted=0）
+                    Array.Clear(buf, 0, StructSize);
+                    CryptoHelper.WriteLe32(buf, 0, MagicPabl);
+                    CryptoHelper.WriteLe16(buf, 4, VersionV1);
+                    buf[6] = PrimaryBootAndroid;
+                    uint newCrc = CryptoHelper.Crc32Update(0u, buf, 0, 28);
+                    CryptoHelper.WriteLe32(buf, 28, newCrc);
+                    r.Action = "reinitialized-corrupt";
+                    r.LicenseAccepted = false;
+                }
+            }
+            else if (headZero)
+            {
+                // 全零原厂状态，按上游布局初始化 32 字节结构体（LicenseTermsAccepted=0）
+                CryptoHelper.WriteLe32(buf, 0, MagicPabl);
+                CryptoHelper.WriteLe16(buf, 4, VersionV1);
+                buf[6] = PrimaryBootAndroid;
+                uint newCrc = CryptoHelper.Crc32Update(0u, buf, 0, 28);
+                CryptoHelper.WriteLe32(buf, 28, newCrc);
+                r.Action = "initialized-empty";
+                r.LicenseAccepted = false;
+            }
+            else
+            {
+                r.Action = "skip-unknown-data";
+                r.Error = "misc+0x1000 存在非零且非 PABL 魔数的未知数据，为安全起见未覆盖。";
+                return r;
+            }
+
+            // 输出严格自检：头字段、CRC32、尾区 0x1020..0x1FFF 零改动、LicenseTermsAccepted 零越权
+            if (CryptoHelper.ReadLe32(buf, 0) != MagicPabl ||
+                (ushort)(buf[4] | (buf[5] << 8)) != VersionV1 ||
+                buf[6] != PrimaryBootAndroid ||
+                CryptoHelper.ReadLe32(buf, 28) != CryptoHelper.Crc32Update(0u, buf, 0, 28))
+            {
+                r.Action = "self-check-failed";
+                r.Error = "misc+0x1000 生成结果自检失败。";
+                return r;
+            }
+            if (r.Action == "updated-existing" && buf[14] != lba1In[14])
+            {
+                r.Action = "self-check-failed";
+                r.Error = "LicenseTermsAccepted 状态意外变化，已中止。";
+                return r;
+            }
+            if (r.Action != "updated-existing" && buf[14] != 0)
+            {
+                r.Action = "self-check-failed";
+                r.Error = "初始化时 LicenseTermsAccepted 必须为 0，已中止。";
+                return r;
+            }
+            for (int i = StructSize; i < BlockSize; i++)
+            {
+                if (buf[i] != lba1In[i])
+                {
+                    r.Action = "self-check-failed";
+                    r.Error = "misc+0x1020..0x1FFF 尾区字节意外变化，已中止。";
+                    return r;
+                }
+            }
+
+            r.Ok = true;
+            r.Changed = true;
+            r.OutputBlock = buf;
+            r.OutputSha256 = CryptoHelper.Sha256Bytes(buf);
+            return r;
         }
     }
 }
@@ -4647,6 +4801,67 @@ function Write-BlockFileVerified {
     }
 }
 
+function Resolve-MiscPartitionInfo {
+    param([string]$DevSerial, [bool]$UseSu)
+    $probeCmd = 'for c in /dev/block/by-name/misc /dev/block/bootdevice/by-name/misc /dev/block/platform/soc/1d84000.ufshc/by-name/misc /dev/block/platform/soc/*/by-name/misc; do if [ -e "$c" ]; then p=$(readlink -f "$c" 2>/dev/null || echo "$c"); if [ -b "$p" ]; then sz=$(blockdev --getsize64 "$p" 2>/dev/null || echo 0); echo "$p|$sz"; break; fi; fi; done'
+    $raw = (Invoke-AdbShell -DevSerial $DevSerial -ShellCmd $probeCmd -UseSu $UseSu -NoCheck).StdOut.Trim()
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    $line = ($raw -split "`r?`n") | Where-Object { $_ -match '^/dev/.+\|\d+$' } | Select-Object -First 1
+    if (-not $line) { return $null }
+    $parts = $line.Split("|")
+    $sz = [int64]0
+    if (-not [int64]::TryParse($parts[1], [ref]$sz)) { return $null }
+    if ($sz -lt 8192) { return $null }
+    return [PSCustomObject]@{ BlockPath = $parts[0]; Bytes = $sz }
+}
+
+function Invoke-SetMiscPrimaryBootAndroid {
+    param([string]$DevSerial, [bool]$UseSu, [string]$BackupDir, [switch]$DryRunOnly)
+    $miscInfo = Resolve-MiscPartitionInfo -DevSerial $DevSerial -UseSu $UseSu
+    if (-not $miscInfo) {
+        Write-Warn "未探测到可用的 misc 块设备（或容量小于 8 KiB），已跳过自动切换 Primary Boot OS。"
+        return [PSCustomObject]@{ Ok = $false; LicenseAccepted = $false; Reason = "misc-not-found" }
+    }
+    $miscOrigPath = Join-Path $BackupDir "misc_lba1_orig.bin"
+    $miscNewPath  = Join-Path $BackupDir "misc_lba1_android.bin"
+    try {
+        Pull-BlockRange -DevSerial $DevSerial -UseSu $UseSu -BlockPath $miscInfo.BlockPath -Bs 4096 -Skip 1 -Count 1 -LocalDest $miscOrigPath
+    } catch {
+        Write-Warn "读取 misc+0x1000 失败（已跳过自动切换，不影响已刷入的 boot/GPT）: $($_.Exception.Message)"
+        return [PSCustomObject]@{ Ok = $false; LicenseAccepted = $false; Reason = "read-failed" }
+    }
+    $origBytes = [System.IO.File]::ReadAllBytes($miscOrigPath)
+    $patchRes = [PablAutoRelock.MiscCfgEngine]::PatchPrimaryBootAndroid($origBytes)
+    if (-not $patchRes.Ok) {
+        Write-Warn "已安全跳过自动切换 Primary Boot OS: $($patchRes.Error)"
+        return [PSCustomObject]@{ Ok = $false; LicenseAccepted = $false; Reason = $patchRes.Action }
+    }
+    if (-not $patchRes.Changed) {
+        Write-Ok "misc+0x1000 默认启动系统 (Primary Boot OS) 已是 Android (Trailing Boot)，无需重复写入！"
+        return [PSCustomObject]@{ Ok = $true; LicenseAccepted = $patchRes.LicenseAccepted; Reason = $patchRes.Action }
+    }
+    [System.IO.File]::WriteAllBytes($miscNewPath, $patchRes.OutputBlock)
+    if ($DryRunOnly) {
+        Write-Ok "[DryRun] misc+0x1000 配置块演练生成并自检通过（$($patchRes.Action)，LicenseTermsAccepted=$($patchRes.LicenseAccepted)，未写入手机）！"
+        return [PSCustomObject]@{ Ok = $true; LicenseAccepted = $patchRes.LicenseAccepted; Reason = "dryrun-$($patchRes.Action)" }
+    }
+    try {
+        Write-BlockFileVerified -DevSerial $DevSerial -UseSu $UseSu -LocalFile $miscNewPath -BlockPath $miscInfo.BlockPath -Bs 4096 -SeekSectors 1 -ExpectedSha256 $patchRes.OutputSha256
+        Write-Ok "已自动将 Primary Boot OS 切换为 Android (Trailing Boot)！(misc+0x1000 4 KiB RMW + 回读 SHA-256 校验通过，原块已备份至 misc_lba1_orig.bin)"
+        return [PSCustomObject]@{ Ok = $true; LicenseAccepted = $patchRes.LicenseAccepted; Reason = $patchRes.Action }
+    } catch {
+        Write-Err "写入 misc+0x1000 失败: $($_.Exception.Message)"
+        Write-Warn "正在尝试自动恢复原厂 misc_lba1_orig.bin（不回滚已校验通过的 boot/GPT）..."
+        try {
+            Write-BlockFileVerified -DevSerial $DevSerial -UseSu $UseSu -LocalFile $miscOrigPath -BlockPath $miscInfo.BlockPath -Bs 4096 -SeekSectors 1 -ExpectedSha256 $patchRes.InputSha256
+            Write-Ok "misc_lba1_orig.bin 已自动恢复并通过回读校验。"
+        } catch {
+            Write-Warn "misc+0x1000 恢复未确认成功（不影响开机进入 PABL-FB，可在 PABL Settings 手动设置）: $($_.Exception.Message)"
+        }
+        return [PSCustomObject]@{ Ok = $false; LicenseAccepted = $false; Reason = "write-failed" }
+    }
+}
+
 # ==============================================================================
 # 8. 模式 A：ADB Root 全自动一键伪回锁（含自动备份、无损尾随、回读校验与失败自动回滚）
 # ==============================================================================
@@ -4676,7 +4891,7 @@ function Invoke-AdbAutoRelock {
     Write-LogLine "Start ADB Auto-Relock for $($TargetDevice.Spec) on $devSerial"
 
     # 1. 动态探测 LUN4 并提取实时主/备 GPT
-    Write-Info "步骤 [1/7] 正在探测 LUN4 块设备并读取实时主/备 GPT4..."
+    Write-Info "步骤 [1/8] 正在探测 LUN4 块设备并读取实时主/备 GPT4..."
     $disk = Discover-Lun4Disk -DevSerial $devSerial -UseSu $useSu
     Write-Ok "LUN4 节点: $($disk.DiskPath) (probe=$($disk.ProbePart), 扇区=$($disk.SectorSize)B, 总扇区=$($disk.DiskSectors))"
 
@@ -4701,7 +4916,7 @@ function Invoke-AdbAutoRelock {
     Write-Info "已生成专属救援文档: $guidePath"
 
     # 2. 完整备份关键原厂分区
-    Write-Info "步骤 [2/7] 正在完整备份关键分区至本地安全目录..."
+    Write-Info "步骤 [2/8] 正在完整备份关键分区至本地安全目录..."
     $bootPart = Resolve-PartitionBlock -DevSerial $devSerial -UseSu $useSu -PartName "boot_$liveSlot"
     if (-not $bootPart) {
         throw "无法定位当前活动槽位分区 boot_$liveSlot。"
@@ -4768,7 +4983,7 @@ function Invoke-AdbAutoRelock {
     # 4. 获取并严格校验 PABL-FB 固件与 OTA Bridge 模块
     $useLocalImg = -not [string]::IsNullOrWhiteSpace($TargetDevice.LocalImgPath)
     if ($useLocalImg) {
-        Write-Info "步骤 [3/7] 使用本地自建 PABL-FB 镜像并执行严格格式与设备标识校验..."
+        Write-Info "步骤 [3/8] 使用本地自建 PABL-FB 镜像并执行严格格式与设备标识校验..."
         $pablImgLocal = $TargetDevice.LocalImgPath
         if (-not (Test-Path -LiteralPath $pablImgLocal)) {
             throw "本地 PABL-FB 镜像文件不存在: $pablImgLocal"
@@ -4779,7 +4994,7 @@ function Invoke-AdbAutoRelock {
         }
         Write-Ok "本地自建 PABL-FB 镜像校验通过！(SHA-256=$($imgCheck.Sha256.Substring(0,16))... | BootImg v$($imgCheck.HeaderVersion) ARMd/_FVH [OK] | pabl_fb.device=$($imgCheck.DeviceSpec) [OK])"
     } else {
-        Write-Info "步骤 [3/7] 正在从 GitHub Release 获取最新固件 ($($TargetDevice.Version))..."
+        Write-Info "步骤 [3/8] 正在从 GitHub Release 获取最新固件 ($($TargetDevice.Version))..."
         $imgFileName = if (-not [string]::IsNullOrWhiteSpace($TargetDevice.ImgFileName)) { $TargetDevice.ImgFileName } else { Split-Path -Leaf $TargetDevice.ImgUrl }
         $pablImgLocal = Join-Path $DownloadDir $imgFileName
         $activeSha = $TargetDevice.Sha256
@@ -4837,7 +5052,7 @@ function Invoke-AdbAutoRelock {
     }
 
     # 5. 在 PC 端封装无损尾随内核 boot 镜像并执行字节级回溯重建校验
-    Write-Info "步骤 [4/7] 正在构建并验证目标 boot_$liveSlot 镜像..."
+    Write-Info "步骤 [4/8] 正在构建并验证目标 boot_$liveSlot 镜像..."
     $packedBootPath = Join-Path $workDir "boot_${liveSlot}_packed.img"
     $packRes = $null
     if ($bootInspect.IsPablFront -and $bootInspect.HasValidPabt) {
@@ -4873,10 +5088,12 @@ function Invoke-AdbAutoRelock {
     } else {
         Write-Host "  2) LUN4 GPT ($($disk.DiskPath)) : 已是 $($gptPlan.LiveLayout)，无需改写"
     }
+    Write-Host "  3) misc+0x1000 : 自动将 Primary Boot OS 切换为 Android (Trailing Boot)（4 KiB RMW + 回读校验，保留协议确认状态）"
     Write-Host "  原厂备份 : $backupDir"
     Write-Host "========================================================================" -ForegroundColor Cyan
 
     if ($DryRun) {
+        $null = Invoke-SetMiscPrimaryBootAndroid -DevSerial $devSerial -UseSu $useSu -BackupDir $backupDir -DryRunOnly
         Write-Ok "[DryRun 模拟演练模式] 所有校验与镜像生成已完成，未向手机写入任何字节！"
         return
     }
@@ -4888,7 +5105,7 @@ function Invoke-AdbAutoRelock {
     }
 
     # 6. 原子写盘 + 全量回读校验 + 异常自动回滚
-    Write-Info "步骤 [5/7] 正在写入 boot_$liveSlot 并执行全量回读 SHA-256 校验..."
+    Write-Info "步骤 [5/8] 正在写入 boot_$liveSlot 并执行全量回读 SHA-256 校验..."
     $script:DeviceModified = $true
     try {
         Write-BlockFileVerified -DevSerial $devSerial -UseSu $useSu -LocalFile $packedBootPath -BlockPath $bootPart.BlockPath -Bs 4096 -SeekSectors 0 -ExpectedSha256 $packRes.OutputSha256
@@ -4907,7 +5124,7 @@ function Invoke-AdbAutoRelock {
     }
 
     if ($gptPlan.Changed) {
-        Write-Info "步骤 [6/7] 正在写入零空洞更名 LUN4 GPT（先备表、后主表，逐表回读校验）..."
+        Write-Info "步骤 [6/8] 正在写入零空洞更名 LUN4 GPT（先备表、后主表，逐表回读校验）..."
         $bakOrigSha  = [PablAutoRelock.CryptoHelper]::Sha256File($liveGptFiles.BakPath)
         $mainOrigSha = [PablAutoRelock.CryptoHelper]::Sha256File($liveGptFiles.MainPath)
         try {
@@ -4931,11 +5148,15 @@ function Invoke-AdbAutoRelock {
             throw "LUN4 GPT 写入异常已中止。"
         }
     } else {
-        Write-Info "步骤 [6/7] LUN4 GPT 已是零空洞更名布局，跳过写入。"
+        Write-Info "步骤 [6/8] LUN4 GPT 已是零空洞更名布局，跳过写入。"
     }
 
-    # 7. 推送官方 pabl_ota_bridge.zip 到手机下载目录
-    Write-Info "步骤 [7/7] 推送配套 OTA Bridge 模块到手机..."
+    # 7. 自动将 PABL-FB Primary Boot OS 切换为 Android (Trailing Boot)（misc+0x1000 4 KiB RMW + 回读校验）
+    Write-Info "步骤 [7/8] 正在自动将 PABL Settings -> Primary Boot OS 切换为 Android (Trailing Boot)..."
+    $miscAutoRes = Invoke-SetMiscPrimaryBootAndroid -DevSerial $devSerial -UseSu $useSu -BackupDir $backupDir
+
+    # 8. 推送官方 pabl_ota_bridge.zip 到手机下载目录
+    Write-Info "步骤 [8/8] 推送配套 OTA Bridge 模块到手机..."
     if ($otaZipLocal -and (Test-Path -LiteralPath $otaZipLocal)) {
         try {
             Invoke-Adb -DevSerial $devSerial -ArgsList @("push", $otaZipLocal, "/sdcard/Download/pabl_ota_bridge.zip") | Out-Null
@@ -4950,10 +5171,21 @@ function Invoke-AdbAutoRelock {
     Write-Host "伪回锁刷入全部完成，且所有分区均已通过全量回读 SHA-256 校验！" -ForegroundColor Green
     Write-Host "================================================================================" -ForegroundColor Green
     Write-Host "【接下来只需 3 步即可进入伪回锁 Android 系统】" -ForegroundColor Cyan
-    Write-Host "  1. 重启后手机将首次进入 PABL-FB 界面，并弹出原作者的非商业许可协议（等待 10 秒倒计时后按电源键同意）。"
-    Write-Host "  2. 本脚本已为你打包好【无损尾随原厂内核】，无需再手动刷 kernel_boot！"
-    Write-Host "     在 PABL-FB 主界面进入『PABL 设置 (PABL Settings)』-> 将『默认启动系统 (Primary Boot OS)』"
-    Write-Host "     切换为『Android (Trailing Boot)』，再返回选中『START』即可正常开机进入伪回锁系统！"
+    if ($miscAutoRes.Ok) {
+        if ($miscAutoRes.LicenseAccepted) {
+            Write-Host "  1. 脚本已自动将『默认启动系统 (Primary Boot OS)』切换为『Android (Trailing Boot)』，且本机已同意过协议。"
+            Write-Host "  2. 重启后无需任何手动操作，手机将直接自动引导进入伪回锁 Android 系统！"
+        } else {
+            Write-Host "  1. 重启后手机将首次进入 PABL-FB 界面，并弹出原作者的非商业许可协议（等待 10 秒倒计时后按电源键同意）。"
+            Write-Host "  2. 脚本已自动为你打包【无损尾随原厂内核】，并已自动将『默认启动系统 (Primary Boot OS)』切换为『Android (Trailing Boot)』！"
+            Write-Host "     同意协议后无需再进『PABL 设置』手动切换，将自动直接引导进入伪回锁 Android 系统！"
+        }
+    } else {
+        Write-Host "  1. 重启后手机将首次进入 PABL-FB 界面，并弹出原作者的非商业许可协议（等待 10 秒倒计时后按电源键同意）。"
+        Write-Host "  2. 本脚本已为你打包好【无损尾随原厂内核】，无需再手动刷 kernel_boot！"
+        Write-Host "     （本次未能自动写入 misc+0x1000）请在 PABL-FB 主界面进入『PABL 设置 (PABL Settings)』->"
+        Write-Host "     将『默认启动系统 (Primary Boot OS)』切换为『Android (Trailing Boot)』，再返回选中『START』即可正常开机！"
+    }
     Write-Host "  3. 进入 Android 系统后，在 KernelSU / SukiSU / APatch 中刷入已自动推送到手机"
     Write-Host "     /sdcard/Download/pabl_ota_bridge.zip 的官方 OTA Bridge 模块，以支持后续增量/全量 OTA！"
     Write-Host ""

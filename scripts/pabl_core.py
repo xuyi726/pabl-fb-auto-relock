@@ -600,7 +600,7 @@ def verify_gpt(gpt: GptImage, expect_layout: str = "any", expect_slot: str = "an
 
     non_empty = [e for e in gpt.entries if not e.is_empty]
     seen: dict[str, int] = {}
-    ranges: list[tuple[int, int, str]] = []
+    ranges: list[tuple[int, int, str, bool]] = []
     for e in non_empty:
         if not e.name:
             errors.append(f"表项 {e.index} TypeGUID 非零但分区名为空。")
@@ -615,12 +615,18 @@ def verify_gpt(gpt: GptImage, expect_layout: str = "any", expect_slot: str = "an
             errors.append(f"分区 '{e.name}' first_lba > last_lba。")
         if e.first_lba < gpt.first_usable_lba or e.last_lba > gpt.last_usable_lba:
             errors.append(f"分区 '{e.name}' LBA 超出可用范围。")
-        ranges.append((e.first_lba, e.last_lba, e.name))
+        ranges.append((e.first_lba, e.last_lba, e.name, e.type_guid == b"\x00" * 16))
 
     ranges.sort()
     for i in range(1, len(ranges)):
         if ranges[i][0] <= ranges[i - 1][1]:
-            errors.append(f"分区 LBA 重叠: {ranges[i - 1][2]} 与 {ranges[i][2]}")
+            zp = "zero" if ranges[i - 1][3] else "nonzero"
+            zc = "zero" if ranges[i][3] else "nonzero"
+            errors.append(
+                f"分区 LBA 重叠: {ranges[i - 1][2]} [{ranges[i - 1][0]}..{ranges[i - 1][1]}, type={zp}] "
+                f"与 {ranges[i][2]} [{ranges[i][0]}..{ranges[i][1]}, type={zc}] "
+                f"(usable=[{gpt.first_usable_lba}..{gpt.last_usable_lba}])"
+            )
 
     active_slot, active_src = detect_active_slot(gpt)
     ba = gpt.find_entry("boot_a")
@@ -1827,6 +1833,115 @@ def cmd_match_device(args: argparse.Namespace) -> int:
     return 0
 
 
+PABL_MISC_CFG_BLOCK_SIZE = 4096
+PABL_MISC_CFG_STRUCT_SIZE = 32
+PABL_MISC_CFG_MAGIC = 0x4C424150  # 'PABL'
+PABL_MISC_CFG_VERSION = 1
+PABL_PRIMARY_BOOT_ANDROID = 2
+
+
+def patch_misc_primary_boot_android(lba1_in: bytes) -> dict[str, Any]:
+    if len(lba1_in) != PABL_MISC_CFG_BLOCK_SIZE:
+        return {
+            "ok": False,
+            "changed": False,
+            "action": "invalid-size",
+            "license_accepted": False,
+            "error": f"misc LBA1 尺寸异常（期望 4096 字节，实际 {len(lba1_in)} 字节）。",
+        }
+    in_sha = hashlib.sha256(lba1_in).hexdigest()
+    buf = bytearray(lba1_in)
+    magic = struct.unpack_from("<I", buf, 0)[0]
+    ver = struct.unpack_from("<H", buf, 4)[0]
+    stored_crc = struct.unpack_from("<I", buf, 28)[0]
+    calc_crc = zlib.crc32(bytes(buf[:28])) & 0xFFFFFFFF
+    head_zero = all(b == 0 for b in buf[:PABL_MISC_CFG_STRUCT_SIZE])
+    prev_primary = -1
+    license_acc = False
+
+    if magic == PABL_MISC_CFG_MAGIC:
+        if ver != PABL_MISC_CFG_VERSION:
+            return {
+                "ok": False,
+                "changed": False,
+                "action": "skip-unsupported-version",
+                "license_accepted": False,
+                "error": f"检测到未知版本的 PABL misc 配置 (version={ver})，为安全起见未修改。",
+            }
+        if calc_crc == stored_crc:
+            prev_primary = int(buf[6])
+            license_acc = buf[14] != 0
+            if buf[6] == PABL_PRIMARY_BOOT_ANDROID:
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "action": "already-android",
+                    "prev_primary": prev_primary,
+                    "license_accepted": license_acc,
+                    "input_sha256": in_sha,
+                    "output_sha256": in_sha,
+                }
+            buf[6] = PABL_PRIMARY_BOOT_ANDROID
+            struct.pack_into("<I", buf, 28, zlib.crc32(bytes(buf[:28])) & 0xFFFFFFFF)
+            action = "updated-existing"
+        else:
+            buf[:PABL_MISC_CFG_STRUCT_SIZE] = b"\x00" * PABL_MISC_CFG_STRUCT_SIZE
+            struct.pack_into("<IHB", buf, 0, PABL_MISC_CFG_MAGIC, PABL_MISC_CFG_VERSION, PABL_PRIMARY_BOOT_ANDROID)
+            struct.pack_into("<I", buf, 28, zlib.crc32(bytes(buf[:28])) & 0xFFFFFFFF)
+            action = "reinitialized-corrupt"
+    elif head_zero:
+        struct.pack_into("<IHB", buf, 0, PABL_MISC_CFG_MAGIC, PABL_MISC_CFG_VERSION, PABL_PRIMARY_BOOT_ANDROID)
+        struct.pack_into("<I", buf, 28, zlib.crc32(bytes(buf[:28])) & 0xFFFFFFFF)
+        action = "initialized-empty"
+    else:
+        return {
+            "ok": False,
+            "changed": False,
+            "action": "skip-unknown-data",
+            "license_accepted": False,
+            "error": "misc+0x1000 存在非零且非 PABL 魔数的未知数据，为安全起见未覆盖。",
+        }
+
+    out_bytes = bytes(buf)
+    if (
+        len(out_bytes) != PABL_MISC_CFG_BLOCK_SIZE
+        or struct.unpack_from("<I", out_bytes, 0)[0] != PABL_MISC_CFG_MAGIC
+        or struct.unpack_from("<H", out_bytes, 4)[0] != PABL_MISC_CFG_VERSION
+        or out_bytes[6] != PABL_PRIMARY_BOOT_ANDROID
+        or struct.unpack_from("<I", out_bytes, 28)[0] != (zlib.crc32(out_bytes[:28]) & 0xFFFFFFFF)
+        or out_bytes[PABL_MISC_CFG_STRUCT_SIZE:] != lba1_in[PABL_MISC_CFG_STRUCT_SIZE:]
+        or (action == "updated-existing" and out_bytes[14] != lba1_in[14])
+        or (action != "updated-existing" and out_bytes[14] != 0)
+    ):
+        return {
+            "ok": False,
+            "changed": False,
+            "action": "self-check-failed",
+            "license_accepted": False,
+            "error": "misc+0x1000 生成结果自检失败。",
+        }
+    return {
+        "ok": True,
+        "changed": True,
+        "action": action,
+        "prev_primary": prev_primary,
+        "license_accepted": license_acc,
+        "input_sha256": in_sha,
+        "output_sha256": hashlib.sha256(out_bytes).hexdigest(),
+        "output_bytes": out_bytes,
+    }
+
+
+def cmd_patch_misc_primary_boot(args: argparse.Namespace) -> int:
+    in_path = Path(args.input)
+    res = patch_misc_primary_boot_android(in_path.read_bytes())
+    out_bytes = res.pop("output_bytes", None)
+    if res.get("ok") and res.get("changed") and out_bytes is not None:
+        Path(args.out).write_bytes(out_bytes)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="PABL-FB Auto-Relock cross-platform binary engine")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1914,6 +2029,11 @@ def main() -> int:
     p_oa = sub.add_parser("old-abl-xbl-spec")
     p_oa.add_argument("codename")
     p_oa.set_defaults(func=cmd_old_abl_xbl_spec)
+
+    p_mc = sub.add_parser("patch-misc-primary-boot")
+    p_mc.add_argument("--input", required=True)
+    p_mc.add_argument("--out", required=True)
+    p_mc.set_defaults(func=cmd_patch_misc_primary_boot)
 
     args = parser.parse_args()
     return args.func(args)
