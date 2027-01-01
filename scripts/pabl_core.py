@@ -575,13 +575,17 @@ def is_unexpanded_last_parti(e: GptEntry, gpt: GptImage) -> bool:
 
 
 def is_zero_type_last_parti_placeholder(e: GptEntry, gpt: GptImage) -> bool:
-    return (
-        e.name == "last_parti"
-        and e.type_guid == b"\x00" * 16
-        and e.first_lba >= gpt.first_usable_lba
-        and e.first_lba <= e.last_lba
+    if e.name != "last_parti" or e.type_guid != b"\x00" * 16:
+        return False
+    expanded_tail = (
+        gpt.first_usable_lba <= e.first_lba <= e.last_lba
         and e.last_lba == gpt.last_usable_lba
     )
+    zero_length = (
+        gpt.first_usable_lba <= e.first_lba <= gpt.last_usable_lba + 1
+        and e.first_lba == e.last_lba + 1
+    )
+    return expanded_tail or zero_length
 
 
 def verify_gpt(gpt: GptImage, expect_layout: str = "any", expect_slot: str = "any") -> dict[str, Any]:

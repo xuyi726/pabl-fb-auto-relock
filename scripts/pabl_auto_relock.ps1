@@ -948,11 +948,11 @@ namespace PablAutoRelock
 
         private static bool IsZeroTypeLastPartiPlaceholder(GptEntry e, GptImage gpt)
         {
-            return e.Name == "last_parti"
-                && CryptoHelper.IsAllZero(e.TypeGuid, 0, 16)
-                && e.FirstLba >= gpt.FirstUsableLba
-                && e.FirstLba <= e.LastLba
-                && e.LastLba == gpt.LastUsableLba;
+            if (e.Name != "last_parti" || !CryptoHelper.IsAllZero(e.TypeGuid, 0, 16))
+                return false;
+            bool expandedTail = (e.FirstLba >= gpt.FirstUsableLba && e.FirstLba <= e.LastLba && e.LastLba == gpt.LastUsableLba);
+            bool zeroLength = (e.LastLba < ulong.MaxValue && e.FirstLba >= gpt.FirstUsableLba && e.FirstLba <= gpt.LastUsableLba + 1UL && e.FirstLba == e.LastLba + 1UL);
+            return expandedTail || zeroLength;
         }
 
         public static GptVerifyResult Verify(GptImage gpt, string expectLayout, string expectSlot)
