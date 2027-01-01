@@ -1268,20 +1268,55 @@ pull_block_range() {
 
 backup_full_partition() {
     local pname="$1" bpath="$2" pbytes="$3" outdir="$4"
+    mkdir -p "$outdir"
     local dest="$outdir/${pname}.img"
     local rtmp="/data/local/tmp/pabl_bak_${pname}_$$.bin"
-    adb_sh "$CONN_SERIAL" "$USE_SU" "dd if='$bpath' of='$rtmp' bs=4096 2>/dev/null && chmod 0644 '$rtmp'" >/dev/null || {
-        adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
-        return 1
-    }
-    adb_run "$CONN_SERIAL" pull "$rtmp" "$dest" >/dev/null || {
-        adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
-        return 1
-    }
+    local remote_sha=""
+    remote_sha="$(adb_sh "$CONN_SERIAL" "$USE_SU" "dd if='$bpath' of='$rtmp' bs=4096 2>/dev/null && sync && chmod 0644 '$rtmp' && (chown shell:shell '$rtmp' 2>/dev/null || true) && (restorecon '$rtmp' 2>/dev/null || true) && sha256sum '$rtmp' | tr -s ' \t' ' ' | cut -d' ' -f1" 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
+    if [ "${#remote_sha}" -ne 64 ]; then
+        remote_sha=""
+    fi
+
+    local ok_pull=0 att got_sz got_sha
+    for att in 1 2; do
+        rm -f "$dest"
+        if adb_run "$CONN_SERIAL" pull "$rtmp" "$dest" >/dev/null 2>&1; then
+            got_sz="$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$dest" 2>/dev/null || echo -1)"
+            if [ "$got_sz" -eq "$pbytes" ] 2>/dev/null; then
+                got_sha="$(python3 "$CORE_PY" sha256 "$dest")"
+                if [ -z "$remote_sha" ] || [ "$got_sha" = "$remote_sha" ]; then
+                    ok_pull=1
+                    break
+                fi
+            fi
+        fi
+        sleep 1
+    done
+
+    if [ "$ok_pull" -ne 1 ]; then
+        warn "adb pull ${pname} 未成功，自动切换 adb exec-out 流式备份并校验 SHA-256..."
+        rm -f "$dest"
+        local ex_cmd="cat $rtmp"
+        if [ "$USE_SU" = "1" ] || [ "$USE_SU" = "true" ]; then
+            ex_cmd="su -c 'cat $rtmp'"
+        fi
+        if adb_run "$CONN_SERIAL" exec-out "$ex_cmd" > "$dest"; then
+            got_sz="$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$dest" 2>/dev/null || echo -1)"
+            if [ "$got_sz" -eq "$pbytes" ] 2>/dev/null; then
+                got_sha="$(python3 "$CORE_PY" sha256 "$dest")"
+                if [ -z "$remote_sha" ] || [ "$got_sha" = "$remote_sha" ]; then
+                    ok_pull=1
+                    ok "已通过 adb exec-out 流式兜底完整备份 ${pname}（SHA-256 一致）！"
+                fi
+            fi
+        fi
+    fi
+
     adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
-    local got_sz
-    got_sz="$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$dest")"
-    [ "$got_sz" -eq "$pbytes" ] || return 1
+    if [ "$ok_pull" -ne 1 ]; then
+        rm -f "$dest"
+        return 1
+    fi
     return 0
 }
 

@@ -4704,25 +4704,143 @@ function Pull-BlockRange {
     }
 }
 
+function Invoke-AdbExecOutToFile {
+    param(
+        [string]$DevSerial,
+        [string]$RemoteCmd,
+        [string]$LocalDest,
+        [int]$TimeoutMs = 180000
+    )
+    $full = @()
+    if (-not [string]::IsNullOrEmpty($DevSerial)) {
+        $full += @("-s", $DevSerial)
+    }
+    $full += @("exec-out", $RemoteCmd)
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $script:AdbExe
+    $escaped = @()
+    foreach ($a in $full) {
+        if ($a -eq "" -or $a -match '[\s"]') {
+            $q = [regex]::Replace($a, '(\\*)"', '$1$1\"')
+            $q = [regex]::Replace($q, '(\\+)$', '$1$1')
+            $escaped += '"' + $q + '"'
+        } else {
+            $escaped += $a
+        }
+    }
+    $psi.Arguments = ($escaped -join " ")
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $fs = [System.IO.File]::Create($LocalDest)
+    try {
+        [void]$proc.Start()
+        $copyTask = $proc.StandardOutput.BaseStream.CopyToAsync($fs)
+        $errTask  = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutMs)) {
+            try { $proc.Kill() } catch {}
+            throw "adb exec-out 超时 (${TimeoutMs}ms)"
+        }
+        $proc.WaitForExit()
+        [void]$copyTask.Wait(15000)
+        $fs.Flush()
+        return [PSCustomObject]@{
+            ExitCode = $proc.ExitCode
+            StdErr   = $errTask.Result
+        }
+    } finally {
+        $fs.Dispose()
+        $proc.Dispose()
+    }
+}
+
 function Backup-FullPartition {
     param(
         [string]$DevSerial, [bool]$UseSu, $PartInfo, [string]$BackupDir
     )
+    New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
     $dest = Join-Path $BackupDir "$($PartInfo.PartName).img"
+    $freeMiB = -1
+    try {
+        $root = [System.IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $BackupDir).Path)
+        $di = New-Object System.IO.DriveInfo($root)
+        $freeMiB = [math]::Round($di.AvailableFreeSpace / 1MB, 1)
+        if ($di.AvailableFreeSpace -lt ([int64]$PartInfo.Bytes + 67108864)) {
+            throw "本地备份磁盘 ($root) 可用空间不足: 剩余 ${freeMiB} MiB，需要备份 $($PartInfo.PartName) ($([math]::Round($PartInfo.Bytes / 1MB, 1)) MiB)。"
+        }
+    } catch {
+        if ($_.Exception.Message -like "*可用空间不足*") { throw }
+    }
+
     $tag = [guid]::NewGuid().ToString("N").Substring(0, 10)
     $remoteTmp = "/data/local/tmp/pabl_bak_$tag.bin"
+    $remoteSha = ""
+    $pulledOk = $false
+    $diagDetails = @()
     try {
-        $cmd = "dd if='$($PartInfo.BlockPath)' of='$remoteTmp' bs=4096 2>/dev/null && chmod 0644 '$remoteTmp'"
-        Invoke-AdbShell -DevSerial $DevSerial -ShellCmd $cmd -UseSu $UseSu -TimeoutMs 180000 | Out-Null
-        Invoke-Adb -DevSerial $DevSerial -ArgsList @("pull", $remoteTmp, $dest) -TimeoutMs 180000 | Out-Null
+        $prepCmd = "dd if='$($PartInfo.BlockPath)' of='$remoteTmp' bs=4096 2>/dev/null && sync && chmod 0644 '$remoteTmp' && (chown shell:shell '$remoteTmp' 2>/dev/null || true) && (restorecon '$remoteTmp' 2>/dev/null || true) && sha256sum '$remoteTmp' | tr -s ' \t' ' ' | cut -d' ' -f1"
+        $prepRes = Invoke-AdbShell -DevSerial $DevSerial -ShellCmd $prepCmd -UseSu $UseSu -TimeoutMs 180000
+        $candSha = ($prepRes.StdOut -split "`r?`n" | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -match '^[0-9a-f]{64}$' } | Select-Object -Last 1)
+        if ($candSha) { $remoteSha = $candSha }
+
+        for ($att = 1; $att -le 2; $att++) {
+            Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+            $pullRes = Invoke-Adb -DevSerial $DevSerial -ArgsList @("pull", $remoteTmp, $dest) -NoCheck -TimeoutMs 180000
+            if ($pullRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $dest) -and (Get-Item -LiteralPath $dest).Length -eq $PartInfo.Bytes) {
+                $localShaTry = [PablAutoRelock.CryptoHelper]::Sha256File($dest)
+                if ([string]::IsNullOrEmpty($remoteSha) -or $localShaTry.Equals($remoteSha, [StringComparison]::OrdinalIgnoreCase)) {
+                    $pulledOk = $true
+                    break
+                }
+                $diagDetails += "pull#$att SHA mismatch (local=$localShaTry remote=$remoteSha)"
+            } else {
+                $localSz = if (Test-Path -LiteralPath $dest) { (Get-Item -LiteralPath $dest).Length } else { -1 }
+                $diagDetails += "pull#$att rc=$($pullRes.ExitCode) localSz=$localSz freeMiB=$freeMiB err=[$($pullRes.StdErr.Trim())] out=[$($pullRes.StdOut.Trim())]"
+            }
+            if ($att -eq 1) { Start-Sleep -Milliseconds 500 }
+        }
+
+        if (-not $pulledOk) {
+            $lsDiag = (Invoke-AdbShell -DevSerial $DevSerial -ShellCmd "ls -laZ '$remoteTmp' 2>&1; df -h /data/local/tmp 2>&1" -UseSu $UseSu -NoCheck).StdOut.Trim()
+            Write-LogLine "WARN: adb pull $($PartInfo.PartName) failed ($($diagDetails -join ' | ')); remote=[$($lsDiag -replace "`r?`n", ' ; ')]"
+            Write-Warn "adb pull $($PartInfo.PartName) 未成功，自动切换 adb exec-out 流式备份并校验 SHA-256..."
+            Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+            $streamCmd = if ($UseSu) { "su -c 'cat $remoteTmp'" } else { "cat $remoteTmp" }
+            $exRes = Invoke-AdbExecOutToFile -DevSerial $DevSerial -RemoteCmd $streamCmd -LocalDest $dest -TimeoutMs 180000
+            if ($exRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $dest) -and (Get-Item -LiteralPath $dest).Length -eq $PartInfo.Bytes) {
+                $localShaEx = [PablAutoRelock.CryptoHelper]::Sha256File($dest)
+                if ([string]::IsNullOrEmpty($remoteSha) -or $localShaEx.Equals($remoteSha, [StringComparison]::OrdinalIgnoreCase)) {
+                    $pulledOk = $true
+                    Write-Ok "已通过 adb exec-out 流式兜底完整备份 $($PartInfo.PartName)（SHA-256 一致）！"
+                } else {
+                    $diagDetails += "exec-out SHA mismatch (local=$localShaEx remote=$remoteSha)"
+                }
+            } else {
+                $localSzEx = if (Test-Path -LiteralPath $dest) { (Get-Item -LiteralPath $dest).Length } else { -1 }
+                $diagDetails += "exec-out rc=$($exRes.ExitCode) localSz=$localSzEx err=[$($exRes.StdErr.Trim())]"
+            }
+        }
     } finally {
         Invoke-AdbShell -DevSerial $DevSerial -ShellCmd "rm -f '$remoteTmp'" -UseSu $UseSu -NoCheck | Out-Null
+    }
+    if (-not $pulledOk) {
+        Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+        throw "备份分区 $($PartInfo.PartName) 失败: $($diagDetails -join ' | ')"
     }
     $actual = (Get-Item -LiteralPath $dest).Length
     if ($actual -ne $PartInfo.Bytes) {
         throw "备份分区 $($PartInfo.PartName) 尺寸不匹配: 实际 $actual, 分区 $($PartInfo.Bytes)"
     }
     $sha = [PablAutoRelock.CryptoHelper]::Sha256File($dest)
+    if ($remoteSha -and (-not $sha.Equals($remoteSha, [StringComparison]::OrdinalIgnoreCase))) {
+        throw "备份分区 $($PartInfo.PartName) SHA-256 校验失败: 本地=$sha, 手机端=$remoteSha"
+    }
     return [PSCustomObject]@{
         PartName  = $PartInfo.PartName
         BlockPath = $PartInfo.BlockPath
