@@ -1585,6 +1585,7 @@ namespace PablAutoRelock
     {
         public bool Ok;
         public string Error;
+        public string Warning;
         public string ModeUsed;
         public string OutputSha256;
         public string ReconstructedSha256;
@@ -1953,6 +1954,100 @@ namespace PablAutoRelock
             return true;
         }
 
+        private static bool FindNonZeroSpan(FileStream fs, ulong offset, ulong length, out ulong firstOff, out ulong lastOff, out ulong nonZeroCount)
+        {
+            firstOff = 0; lastOff = 0; nonZeroCount = 0;
+            bool found = false;
+            fs.Position = (long)offset;
+            byte[] buf = new byte[65536];
+            ulong pos = offset;
+            ulong rem = length;
+            while (rem > 0)
+            {
+                int want = (int)Math.Min((ulong)buf.Length, rem);
+                int got = ReadFull(fs, buf, 0, want);
+                if (got != want) { firstOff = pos; lastOff = pos; nonZeroCount = 1; return true; }
+                for (int i = 0; i < got; i++)
+                {
+                    if (buf[i] != 0)
+                    {
+                        ulong cur = pos + (ulong)i;
+                        if (!found) { firstOff = cur; found = true; }
+                        lastOff = cur;
+                        nonZeroCount++;
+                    }
+                }
+                pos += (ulong)got;
+                rem -= (ulong)got;
+            }
+            return found;
+        }
+
+        private static string FormatNonZeroDiag(FileStream fs, string regionName, ulong regStart, ulong regEnd, ulong firstOff, ulong lastOff, ulong nonZeroCount, ulong origImgSz, ulong vbOff, ulong vbSz, ulong fstart, ulong stockSize)
+        {
+            byte[] head = new byte[16];
+            int headLen = (int)Math.Min(16UL, stockSize > firstOff ? stockSize - firstOff : 0UL);
+            if (headLen > 0)
+            {
+                fs.Position = (long)firstOff;
+                headLen = ReadFull(fs, head, 0, headLen);
+            }
+            StringBuilder hx = new StringBuilder();
+            StringBuilder asc = new StringBuilder();
+            for (int i = 0; i < headLen; i++)
+            {
+                hx.Append(head[i].ToString("x2"));
+                asc.Append((head[i] >= 0x20 && head[i] <= 0x7E) ? (char)head[i] : '.');
+            }
+            string extra = "";
+            if (headLen >= 4 && Encoding.ASCII.GetString(head, 0, 4) == "AVBf" && firstOff + 64UL <= stockSize)
+            {
+                byte[] df = new byte[64];
+                fs.Position = (long)firstOff;
+                if (ReadFull(fs, df, 0, 64) == 64)
+                {
+                    uint dMaj = CryptoHelper.ReadBe32(df, 4);
+                    ulong dOrig = CryptoHelper.ReadBe64(df, 12);
+                    ulong dVbo = CryptoHelper.ReadBe64(df, 20);
+                    ulong dVbs = CryptoHelper.ReadBe64(df, 28);
+                    extra = string.Format(", strayAVBf(v={0}, orig=0x{1:x}, vb=0x{2:x}+0x{3:x})", dMaj, dOrig, dVbo, dVbs);
+                }
+            }
+            return string.Format(
+                "原厂 boot 在 payload/vbmeta/footer 之间存在非零未知数据: region={0} [0x{1:x}..0x{2:x}), first=0x{3:x} ({4:F2} MiB), last=0x{5:x}, nonZeroBytes={6}, head16={7} ({8}){9}; orig=0x{10:x}, vb=0x{11:x}+0x{12:x}, footer=0x{13:x}, size=0x{14:x}",
+                regionName, regStart, regEnd, firstOff, firstOff / 1048576.0, lastOff, nonZeroCount,
+                hx.ToString(), asc.ToString(), extra, origImgSz, vbOff, vbSz, fstart, stockSize);
+        }
+
+        private static string Sha256FileWithZeroedRange(string path, ulong zeroOff, ulong zeroLen)
+        {
+            using (SHA256 sha = SHA256.Create())
+            using (FileStream fs = File.OpenRead(path))
+            {
+                byte[] buf = new byte[65536];
+                ulong pos = 0;
+                ulong total = (ulong)fs.Length;
+                ulong zEnd = zeroOff + zeroLen;
+                while (pos < total)
+                {
+                    int want = (int)Math.Min((ulong)buf.Length, total - pos);
+                    int got = ReadFull(fs, buf, 0, want);
+                    if (got <= 0) break;
+                    ulong chunkEnd = pos + (ulong)got;
+                    if (chunkEnd > zeroOff && pos < zEnd)
+                    {
+                        ulong oStart = Math.Max(pos, zeroOff) - pos;
+                        ulong oEnd = Math.Min(chunkEnd, zEnd) - pos;
+                        Array.Clear(buf, (int)oStart, (int)(oEnd - oStart));
+                    }
+                    sha.TransformBlock(buf, 0, got, null, 0);
+                    pos += (ulong)got;
+                }
+                sha.TransformFinalBlock(new byte[0], 0, 0);
+                return CryptoHelper.BytesToHex(sha.Hash);
+            }
+        }
+
         public static BootInspectResult InspectBootImage(string path)
         {
             BootInspectResult r = new BootInspectResult();
@@ -2120,6 +2215,8 @@ namespace PablAutoRelock
                     }
 
                     bool hasLosslessAvb = false;
+                    bool hasDupAvbFooter = false;
+                    ulong dupAvbFooterOff = 0;
                     ulong origImgSz = 0, origVbOff = 0, vbSz = 0;
                     byte[] rewrittenFooter = null;
 
@@ -2149,10 +2246,35 @@ namespace PablAutoRelock
                                     r.Ok = false; r.Error = "原厂 boot 存在非预期 pre-AVB 间隙。"; return r;
                                 }
                             }
-                            if (!IsStreamRegionZero(sfs, osz, vbo - osz) ||
-                                !IsStreamRegionZero(sfs, vbo + vbs, fstart - (vbo + vbs)))
+                            ulong preFirst, preLast, preCnt;
+                            if (FindNonZeroSpan(sfs, osz, vbo - osz, out preFirst, out preLast, out preCnt))
                             {
-                                r.Ok = false; r.Error = "原厂 boot 在 payload/vbmeta/footer 之间存在非零未知数据。"; return r;
+                                r.Ok = false;
+                                r.Error = FormatNonZeroDiag(sfs, "pre-vbmeta", osz, vbo, preFirst, preLast, preCnt, osz, vbo, vbs, fstart, stockSize);
+                                return r;
+                            }
+                            ulong postStart = vbo + vbs;
+                            ulong postFirst, postLast, postCnt;
+                            if (FindNonZeroSpan(sfs, postStart, fstart - postStart, out postFirst, out postLast, out postCnt))
+                            {
+                                bool isExactDupFooter = false;
+                                if (postFirst + 64UL <= fstart && postLast < postFirst + 64UL)
+                                {
+                                    byte[] dup = new byte[64];
+                                    sfs.Position = (long)postFirst;
+                                    if (ReadFull(sfs, dup, 0, 64) == 64 && CryptoHelper.BytesEqual(dup, footer))
+                                    {
+                                        isExactDupFooter = true;
+                                        hasDupAvbFooter = true;
+                                        dupAvbFooterOff = postFirst;
+                                    }
+                                }
+                                if (!isExactDupFooter)
+                                {
+                                    r.Ok = false;
+                                    r.Error = FormatNonZeroDiag(sfs, "post-vbmeta", postStart, fstart, postFirst, postLast, postCnt, osz, vbo, vbs, fstart, stockSize);
+                                    return r;
+                                }
                             }
                             byte[] vbHead = new byte[4];
                             sfs.Position = (long)vbo;
@@ -2271,13 +2393,22 @@ namespace PablAutoRelock
                         {
                             r.Ok = false; r.Error = "无损尾随自检失败: " + err; return r;
                         }
-                        if (!string.Equals(reconSha, stockSha, StringComparison.OrdinalIgnoreCase))
+                        string expectedSha = hasDupAvbFooter ? Sha256FileWithZeroedRange(stockBootPath, dupAvbFooterOff, 64UL) : stockSha;
+                        if (!string.Equals(reconSha, expectedSha, StringComparison.OrdinalIgnoreCase))
                         {
                             r.Ok = false;
-                            r.Error = "无损回溯重建 SHA-256 不一致！stock=" + stockSha + ", recon=" + reconSha;
+                            r.Error = "无损回溯重建 SHA-256 不一致！expected=" + expectedSha + ", recon=" + reconSha;
                             return r;
                         }
-                        r.ModeUsed = "LOSSLESS_V2 (含无损 AVB 还原校验)";
+                        if (hasDupAvbFooter)
+                        {
+                            r.Warning = string.Format("检测到重复 64B AVBf 尾签残留 @ 0x{0:x} ({1:F2} MiB)，与分区末尾 AVBf 完全一致，已安全清理残留副本（本地 backups 仍完整保留原始备份）。", dupAvbFooterOff, dupAvbFooterOff / 1048576.0);
+                            r.ModeUsed = string.Format("LOSSLESS_V2 (已忽略重复 AVBf @ 0x{0:x})", dupAvbFooterOff);
+                        }
+                        else
+                        {
+                            r.ModeUsed = "LOSSLESS_V2 (含无损 AVB 还原校验)";
+                        }
                         r.ReconstructedSha256 = reconSha;
                     }
                     else
@@ -5118,7 +5249,7 @@ function Write-BlockFileVerified {
         $unroCmd = "for p in /sys/block/$bname/force_ro /sys/class/block/$bname/force_ro /sys/block/$parentName/force_ro /sys/class/block/$parentName/force_ro; do if [ -e `"`$p`" ]; then echo 0 > `"`$p`" 2>/dev/null || true; fi; done; blockdev --setrw '$BlockPath' 2>/dev/null || true"
         Invoke-AdbShell -DevSerial $DevSerial -ShellCmd $unroCmd -UseSu $UseSu -NoCheck | Out-Null
 
-        $ddCmd = "dd if='$remoteTmp' of='$BlockPath' bs=$Bs seek=$SeekSectors conv=fsync 2>/dev/null && sync"
+        $ddCmd = "dd if='$remoteTmp' of='$BlockPath' bs=$Bs seek=$SeekSectors conv=fsync 2>/dev/null && sync && (blockdev --flushbufs '$BlockPath' 2>/dev/null || true)"
         Invoke-AdbShell -DevSerial $DevSerial -ShellCmd $ddCmd -UseSu $UseSu -TimeoutMs 180000 | Out-Null
     } finally {
         Invoke-AdbShell -DevSerial $DevSerial -ShellCmd "rm -f '$remoteTmp'" -UseSu $UseSu -NoCheck | Out-Null
@@ -5189,6 +5320,120 @@ function Invoke-SetMiscPrimaryBootAndroid {
         }
         return [PSCustomObject]@{ Ok = $false; LicenseAccepted = $false; Reason = "write-failed" }
     }
+}
+
+function Complete-PostRebootPrimaryBootAndroid {
+    param(
+        [string]$DevSerial,
+        [string]$DeviceSpec,
+        [int]$TimeoutSec = 180
+    )
+    Write-Host ""
+    Write-Info "正在自动监听设备首次进入 PABL-FB（最多等待 ${TimeoutSec} 秒，按 Ctrl+C 可随时跳过）..."
+    Write-Info "请在手机屏幕弹出非商业许可协议后等待 10 秒倒计时并按电源键同意；"
+    Write-Info "同意后若进入 PABL-FB 菜单，脚本会自动执行 oem set-primary-boot android 并自动开机进入 Android！"
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $startTime = Get-Date
+    Start-Sleep -Seconds 8
+    $stockFbTicks = 0
+    $skippedOther = $false
+
+    while ((Get-Date) -lt $deadline) {
+        # 1) 优先探测 PABL-FB Fastboot
+        $fbRes = Invoke-NativeTool -ExePath $script:FastbootExe -ArgsList @("devices") -TimeoutMs 10000
+        $fbSerials = @()
+        if ($fbRes.ExitCode -eq 0) {
+            foreach ($line in ($fbRes.StdOut -split "`r?`n")) {
+                $t = $line.Trim()
+                if (-not $t) { continue }
+                $parts = $t -split "\s+"
+                if ($parts.Count -ge 2 -and $parts[1] -eq "fastboot") {
+                    $fbSerials += $parts[0]
+                }
+            }
+        }
+        $fbCand = ""
+        if ($fbSerials -contains $DevSerial) {
+            $fbCand = $DevSerial
+        } elseif ($fbSerials.Count -eq 1) {
+            $fbCand = $fbSerials[0]
+        }
+
+        if ($fbCand) {
+            $pablDev = Get-FastbootVar -DevSerial $fbCand -VarName "pabl-fb-device"
+            if (-not [string]::IsNullOrWhiteSpace($pablDev)) {
+                $stockFbTicks = 0
+                if (-not $pablDev.Equals($DeviceSpec, [StringComparison]::OrdinalIgnoreCase)) {
+                    if (-not $skippedOther) {
+                        Write-Warn "检测到另一台 PABL-FB 设备 ($fbCand, $pablDev)，与当前目标 ($DeviceSpec) 不匹配，已忽略。"
+                        $skippedOther = $true
+                    }
+                } else {
+                    Write-Info "检测到设备已进入 PABL-FB Fastboot ($fbCand, pabl-fb-device=$pablDev)，正在补设默认启动系统..."
+                    $rSet = Invoke-Fastboot -DevSerial $fbCand -ArgsList @("oem", "set-primary-boot", "android") -NoCheck -TimeoutMs 15000
+                    $setTxt = (($rSet.StdOut + "`n" + $rSet.StdErr).Trim())
+                    if ($rSet.ExitCode -eq 0) {
+                        $rVer = Invoke-Fastboot -DevSerial $fbCand -ArgsList @("oem", "set-primary-boot") -NoCheck -TimeoutMs 15000
+                        $verTxt = (($rVer.StdOut + "`n" + $rVer.StdErr).Trim())
+                        $verified = ($rVer.ExitCode -eq 0 -and $verTxt -match '(?i)primary-boot-os:\s*android') -or ($setTxt -match '(?i)primary-boot-os:\s*android')
+                        if ($verified) {
+                            Write-Ok "已通过 PABL-FB 官方 Fastboot 接口将 Primary Boot OS 设为 Android (Trailing Boot)（UEFI 持久化已校验）！"
+                        } else {
+                            Write-Ok "已向 PABL-FB 发送 oem set-primary-boot android 并收到成功应答！"
+                        }
+                        $rCont = Invoke-Fastboot -DevSerial $fbCand -ArgsList @("continue") -NoCheck -TimeoutMs 15000
+                        if ($rCont.ExitCode -eq 0) {
+                            Write-Ok "已自动发送 fastboot continue，手机正在开机进入伪回锁 Android 系统！"
+                        } else {
+                            Write-Warn "启动项已设置完成，请在手机屏幕手动选中 START 开机。"
+                        }
+                        return $true
+                    } else {
+                        Write-Warn "当前 PABL-FB 固件执行 oem set-primary-boot android 失败: $setTxt"
+                        Write-Warn "请在手机『PABL 设置 (PABL Settings)』中手动切换一次『Android (Trailing Boot)』，再选 START 开机（之后会永久保持）。"
+                        return $false
+                    }
+                }
+            } else {
+                $stockFbTicks++
+                if ($stockFbTicks -ge 3) {
+                    Write-Warn "检测到设备停留在原厂 Fastboot ($fbCand)，尚未进入 PABL-FB；请先排查 ABL/XBL 版本或槽位状态。"
+                    return $false
+                }
+            }
+        } else {
+            $stockFbTicks = 0
+        }
+
+        # 2) 若步骤 [7/8] 已直接生效，手机会跳过 PABL-FB 菜单直接进入 Android
+        if (((Get-Date) - $startTime).TotalSeconds -ge 15) {
+            $adbRes = Invoke-NativeTool -ExePath $script:AdbExe -ArgsList @("devices") -TimeoutMs 10000
+            if ($adbRes.ExitCode -eq 0) {
+                $adbUp = $false
+                foreach ($line in ($adbRes.StdOut -split "`r?`n")) {
+                    $t = $line.Trim()
+                    if ($t -match ("^" + [regex]::Escape($DevSerial) + "\s+device$")) {
+                        $adbUp = $true
+                        break
+                    }
+                }
+                if ($adbUp) {
+                    $bc = Invoke-Adb -DevSerial $DevSerial -ArgsList @("shell", "getprop", "sys.boot_completed") -NoCheck -TimeoutMs 8000
+                    if ($bc.ExitCode -eq 0 -and $bc.StdOut.Trim() -eq "1") {
+                        Write-Ok "手机已直接自动进入 Android 系统，默认启动系统已生效，无需补设！"
+                        return $true
+                    }
+                }
+            }
+        }
+
+        Start-Sleep -Seconds 2
+    }
+
+    Write-Warn "等待超时（${TimeoutSec} 秒内未检测到 PABL-FB Fastboot 或 Android 开机完成），本次刷入已完成且不受影响。"
+    Write-Info "若手机仍停在 PABL-FB 界面，请在『PABL 设置 (PABL Settings)』手动切一次『Android (Trailing Boot)』再选 START（之后会永久保持）。"
+    return $false
 }
 
 function Write-FlashState {
@@ -5649,9 +5894,13 @@ function Invoke-AdbAutoRelock {
     if (-not $packRes.Ok) {
         throw "尾随内核镜像构建/自检失败: $($packRes.Error)"
     }
+    if ($packRes.Warning) {
+        Write-Warn $packRes.Warning
+    }
     Write-Ok "目标 boot_$liveSlot 构建并自检通过！模式: $($packRes.ModeUsed)"
     if ($packRes.ReconstructedSha256) {
-        Write-Ok "无损回溯重建证明: 重建原厂 SHA-256 == 备份原厂 SHA-256 ($($packRes.ReconstructedSha256.Substring(0,16))...) 100% 一致！"
+        $reconLabel = if ($packRes.Warning) { "清理重复 AVBf 副本后的原厂 SHA-256" } else { "备份原厂 SHA-256" }
+        Write-Ok "无损回溯重建证明: 重建 SHA-256 == $reconLabel ($($packRes.ReconstructedSha256.Substring(0,16))...) 100% 一致！"
     }
 
     # 展示最终写盘计划
@@ -5779,8 +6028,9 @@ function Invoke-AdbAutoRelock {
             Write-Host "  2. 重启后无需任何手动操作，手机将直接自动引导进入伪回锁 Android 系统！"
         } else {
             Write-Host "  1. 重启后手机将首次进入 PABL-FB 界面，并弹出原作者的非商业许可协议（等待 10 秒倒计时后按电源键同意）。"
-            Write-Host "  2. 脚本已自动为你打包【无损尾随原厂内核】，并已自动将『默认启动系统 (Primary Boot OS)』切换为『Android (Trailing Boot)』！"
-            Write-Host "     同意协议后无需再进『PABL 设置』手动切换，将自动直接引导进入伪回锁 Android 系统！"
+            Write-Host "  2. 脚本已自动为你打包【无损尾随原厂内核】，并已预写『默认启动系统 (Primary Boot OS)』=『Android (Trailing Boot)』。"
+            Write-Host "     部分机型（如首次进 PABL-FB 时 misc+0x1000 缺失/被重置）同意协议后会停在 PABL-FB 菜单："
+            Write-Host "     若下方选择 y 自动重启，脚本会自动等待你同意协议并通过 fastboot oem set-primary-boot android 补设后自动开机！"
         }
     } else {
         Write-Host "  1. 重启后手机将首次进入 PABL-FB 界面，并弹出原作者的非商业许可协议（等待 10 秒倒计时后按电源键同意）。"
@@ -5797,11 +6047,13 @@ function Invoke-AdbAutoRelock {
     Write-Host "================================================================================" -ForegroundColor Green
     Write-Host ""
 
-    $rb = Read-Host "是否现在自动重启手机进入 PABL-FB？(输入 y 立即重启，其他按键稍后手动重启)"
+    $script:DeviceModified = $false
+    $rb = Read-Host "是否现在自动重启手机进入 PABL-FB 并自动补设默认启动系统？(输入 y 立即重启，其他按键稍后手动重启)"
     if ($rb.Trim().ToLowerInvariant() -eq "y") {
         Write-Info "正在重启设备..."
         Invoke-Adb -DevSerial $devSerial -ArgsList @("reboot") -NoCheck | Out-Null
         Write-Ok "已发送重启指令！"
+        $null = Complete-PostRebootPrimaryBootAndroid -DevSerial $devSerial -DeviceSpec $TargetDevice.Spec -TimeoutSec 180
     }
 }
 

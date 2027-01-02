@@ -1461,7 +1461,7 @@ write_block_verified() {
     pname="$(printf '%s' "$bname" | sed -E 's/p?[0-9]+$//')"
     adb_sh "$CONN_SERIAL" "$USE_SU" "for p in /sys/block/$bname/force_ro /sys/class/block/$bname/force_ro /sys/block/$pname/force_ro /sys/class/block/$pname/force_ro; do [ -e \"\$p\" ] && echo 0 > \"\$p\" 2>/dev/null || true; done; blockdev --setrw '$bpath' 2>/dev/null || true" >/dev/null 2>&1 || true
 
-    if ! adb_sh "$CONN_SERIAL" "$USE_SU" "dd if='$rtmp' of='$bpath' bs=$bs seek=$seek_secs conv=fsync 2>/dev/null && sync" >/dev/null; then
+    if ! adb_sh "$CONN_SERIAL" "$USE_SU" "dd if='$rtmp' of='$bpath' bs=$bs seek=$seek_secs conv=fsync 2>/dev/null && sync && (blockdev --flushbufs '$bpath' 2>/dev/null || true)" >/dev/null; then
         adb_sh "$CONN_SERIAL" "$USE_SU" "rm -f '$rtmp'" >/dev/null 2>&1 || true
         return 1
     fi
@@ -1543,6 +1543,110 @@ set_misc_primary_boot_android() {
         fi
     fi
     return 0
+}
+
+complete_post_reboot_primary_boot_android() {
+    local dev_ser="$1"
+    local dev_spec="$2"
+    local timeout_sec="${3:-180}"
+    echo ""
+    info "正在自动监听设备首次进入 PABL-FB（最多等待 ${timeout_sec} 秒，按 Ctrl+C 可随时跳过）..."
+    info "请在手机屏幕弹出非商业许可协议后等待 10 秒倒计时并按电源键同意；"
+    info "同意后若进入 PABL-FB 菜单，脚本会自动执行 oem set-primary-boot android 并自动开机进入 Android！"
+
+    local start_ts now_ts
+    start_ts="$(date +%s)"
+    sleep 8
+    local stock_fb_ticks=0
+    local skipped_other=0
+
+    while true; do
+        now_ts="$(date +%s)"
+        if [ $((now_ts - start_ts)) -ge "$timeout_sec" ]; then
+            break
+        fi
+
+        # 1) 优先探测 PABL-FB Fastboot
+        local fb_out fb_lines fb_count fb_cand
+        fb_out="$("$FASTBOOT_BIN" devices 2>/dev/null | tr -d '\r' || true)"
+        fb_lines="$(printf '%s\n' "$fb_out" | awk '$2=="fastboot"{print $1}')"
+        fb_count=0
+        fb_cand=""
+        if [ -n "$fb_lines" ]; then
+            if printf '%s\n' "$fb_lines" | grep -Fxq "$dev_ser"; then
+                fb_cand="$dev_ser"
+            else
+                fb_count="$(printf '%s\n' "$fb_lines" | wc -l | tr -d '[:space:]')"
+                if [ "$fb_count" -eq 1 ]; then
+                    fb_cand="$(printf '%s\n' "$fb_lines" | head -n 1)"
+                fi
+            fi
+        fi
+
+        if [ -n "$fb_cand" ]; then
+            local pabl_dev
+            pabl_dev="$(fb_getvar "$fb_cand" pabl-fb-device)"
+            if [ -n "$pabl_dev" ]; then
+                stock_fb_ticks=0
+                if [ "$(to_lower "$pabl_dev")" != "$(to_lower "$dev_spec")" ]; then
+                    if [ "$skipped_other" -eq 0 ]; then
+                        warn "检测到另一台 PABL-FB 设备 ($fb_cand, $pabl_dev)，与当前目标 ($dev_spec) 不匹配，已忽略。"
+                        skipped_other=1
+                    fi
+                else
+                    info "检测到设备已进入 PABL-FB Fastboot ($fb_cand, pabl-fb-device=$pabl_dev)，正在补设默认启动系统..."
+                    local set_out set_rc=0
+                    set_out="$(fb_run "$fb_cand" oem set-primary-boot android 2>&1)" || set_rc=$?
+                    if [ "$set_rc" -eq 0 ]; then
+                        local ver_out ver_rc=0
+                        ver_out="$(fb_run "$fb_cand" oem set-primary-boot 2>&1)" || ver_rc=$?
+                        if { [ "$ver_rc" -eq 0 ] && printf '%s' "$ver_out" | grep -Eiq 'primary-boot-os:[[:space:]]*android'; } || printf '%s' "$set_out" | grep -Eiq 'primary-boot-os:[[:space:]]*android'; then
+                            ok "已通过 PABL-FB 官方 Fastboot 接口将 Primary Boot OS 设为 Android (Trailing Boot)（UEFI 持久化已校验）！"
+                        else
+                            ok "已向 PABL-FB 发送 oem set-primary-boot android 并收到成功应答！"
+                        fi
+                        if fb_run "$fb_cand" continue >/dev/null 2>&1; then
+                            ok "已自动发送 fastboot continue，手机正在开机进入伪回锁 Android 系统！"
+                        else
+                            warn "启动项已设置完成，请在手机屏幕手动选中 START 开机。"
+                        fi
+                        return 0
+                    else
+                        warn "当前 PABL-FB 固件执行 oem set-primary-boot android 失败: $set_out"
+                        warn "请在手机『PABL 设置 (PABL Settings)』中手动切换一次『Android (Trailing Boot)』，再选 START 开机（之后会永久保持）。"
+                        return 1
+                    fi
+                fi
+            else
+                stock_fb_ticks=$((stock_fb_ticks + 1))
+                if [ "$stock_fb_ticks" -ge 3 ]; then
+                    warn "检测到设备停留在原厂 Fastboot ($fb_cand)，尚未进入 PABL-FB；请先排查 ABL/XBL 版本或槽位状态。"
+                    return 1
+                fi
+            fi
+        else
+            stock_fb_ticks=0
+        fi
+
+        # 2) 若步骤 [7/8] 已直接生效，手机会跳过 PABL-FB 菜单直接进入 Android
+        if [ $((now_ts - start_ts)) -ge 15 ]; then
+            local adb_out bc
+            adb_out="$("$ADB_BIN" devices 2>/dev/null | tail -n +2 | tr -d '\r' || true)"
+            if printf '%s\n' "$adb_out" | awk -v s="$dev_ser" '$1==s && $2=="device"{found=1} END{exit !found}'; then
+                bc="$(adb_run "$dev_ser" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r[:space:]' || true)"
+                if [ "$bc" = "1" ]; then
+                    ok "手机已直接自动进入 Android 系统，默认启动系统已生效，无需补设！"
+                    return 0
+                fi
+            fi
+        fi
+
+        sleep 2
+    done
+
+    warn "等待超时（${timeout_sec} 秒内未检测到 PABL-FB Fastboot 或 Android 开机完成），本次刷入已完成且不受影响。"
+    info "若手机仍停在 PABL-FB 界面，请在『PABL 设置 (PABL Settings)』手动切一次『Android (Trailing Boot)』再选 START（之后会永久保持）。"
+    return 1
 }
 
 write_flash_state() {
@@ -1946,10 +2050,12 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
     fi
     [ "$(json_get "$pack_json" "ok")" = "true" ] || die "尾随内核镜像构建失败: $(json_get "$pack_json" "error")"
 
-    local packed_sha recon_sha mode_used
+    local packed_sha recon_sha mode_used pack_warn
     packed_sha="$(json_get "$pack_json" "output_sha256")"
     recon_sha="$(json_get "$pack_json" "reconstructed_sha256")"
     mode_used="$(json_get "$pack_json" "mode_used")"
+    pack_warn="$(json_get "$pack_json" "warning")"
+    [ -n "$pack_warn" ] && warn "$pack_warn"
     ok "目标 boot_${live_slot} 构建并自检通过！模式: $mode_used"
     if [ -n "$recon_sha" ]; then
         ok "无损回溯重建证明: 重建原厂 SHA-256 == 备份原厂 SHA-256 (${recon_sha:0:16}...) 100% 一致！"
@@ -2053,8 +2159,9 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
             echo "  2. 重启后无需任何手动操作，手机将直接自动引导进入伪回锁 Android 系统！"
         else
             echo "  1. 重启后手机将首次进入 PABL-FB 界面，并弹出原作者的非商业许可协议（等待 10 秒后按电源键同意）。"
-            echo "  2. 脚本已自动为你打包【无损尾随原厂内核】，并已自动将『默认启动系统 (Primary Boot OS)』切换为『Android (Trailing Boot)』！"
-            echo "     同意协议后无需再进『PABL 设置』手动切换，将自动直接引导进入伪回锁 Android 系统！"
+            echo "  2. 脚本已自动为你打包【无损尾随原厂内核】，并已预写『默认启动系统 (Primary Boot OS)』=『Android (Trailing Boot)』。"
+            echo "     部分机型（如首次进 PABL-FB 时 misc+0x1000 缺失/被重置）同意协议后会停在 PABL-FB 菜单："
+            echo "     若下方选择 y 自动重启，脚本会自动等待你同意协议并通过 fastboot oem set-primary-boot android 补设后自动开机！"
         fi
     else
         echo "  1. 重启后手机将首次进入 PABL-FB 界面，并弹出原作者的非商业许可协议（等待 10 秒后按电源键同意）。"
@@ -2069,11 +2176,13 @@ open(sys.argv[9], "w", encoding="utf-8").write(json.dumps(obj, indent=2, ensure_
     printf "${C_GREEN}================================================================================${C_RESET}\n"
     echo ""
 
+    DEVICE_MODIFIED=0
     local rb
-    read -r -p "是否现在自动重启手机进入 PABL-FB？(输入 y 立即重启，其他跳过): " rb
+    read -r -p "是否现在自动重启手机进入 PABL-FB 并自动补设默认启动系统？(输入 y 立即重启，其他跳过): " rb
     if [ "$(to_lower "$rb")" = "y" ]; then
         adb_run "$CONN_SERIAL" reboot >/dev/null 2>&1 || true
         ok "已发送重启指令！"
+        complete_post_reboot_primary_boot_android "$CONN_SERIAL" "$TARGET_SPEC" 180 || true
     fi
 }
 

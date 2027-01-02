@@ -1048,6 +1048,89 @@ def reconstruct_stock_boot_sha256(packed_path: Path) -> str:
         return h.hexdigest()
 
 
+def find_nonzero_span(f: io.BufferedReader, offset: int, length: int) -> tuple[int, int, int] | None:
+    first_off = -1
+    last_off = -1
+    nz_count = 0
+    f.seek(offset)
+    pos = offset
+    rem = length
+    while rem > 0:
+        chunk = f.read(min(65536, rem))
+        if not chunk:
+            return (pos, pos, 1)
+        if any(chunk):
+            for idx, b in enumerate(chunk):
+                if b:
+                    cur = pos + idx
+                    if first_off < 0:
+                        first_off = cur
+                    last_off = cur
+                    nz_count += 1
+        pos += len(chunk)
+        rem -= len(chunk)
+    if first_off < 0:
+        return None
+    return (first_off, last_off, nz_count)
+
+
+def format_nonzero_diag(
+    f: io.BufferedReader,
+    region_name: str,
+    reg_start: int,
+    reg_end: int,
+    first_off: int,
+    last_off: int,
+    nz_count: int,
+    orig_img_sz: int,
+    vb_off: int,
+    vb_sz: int,
+    fstart: int,
+    stock_sz: int,
+) -> str:
+    f.seek(first_off)
+    head = f.read(min(16, max(0, stock_sz - first_off)))
+    hx = head.hex()
+    asc = "".join(chr(b) if 0x20 <= b <= 0x7E else "." for b in head)
+    extra = ""
+    if head[:4] == b"AVBf" and first_off + 64 <= stock_sz:
+        f.seek(first_off)
+        df = f.read(64)
+        if len(df) == 64:
+            dmaj = struct.unpack_from(">I", df, 4)[0]
+            dorig, dvbo, dvbs = struct.unpack_from(">QQQ", df, 12)
+            extra = f", strayAVBf(v={dmaj}, orig=0x{dorig:x}, vb=0x{dvbo:x}+0x{dvbs:x})"
+    return (
+        f"原厂 boot 在 payload/vbmeta/footer 之间存在非零未知数据: "
+        f"region={region_name} [0x{reg_start:x}..0x{reg_end:x}), "
+        f"first=0x{first_off:x} ({first_off / 1048576.0:.2f} MiB), "
+        f"last=0x{last_off:x}, nonZeroBytes={nz_count}, head16={hx} ({asc}){extra}; "
+        f"orig=0x{orig_img_sz:x}, vb=0x{vb_off:x}+0x{vb_sz:x}, footer=0x{fstart:x}, size=0x{stock_sz:x}"
+    )
+
+
+def sha256_file_with_zeroed_range(path: Path, zero_off: int, zero_len: int) -> str:
+    h = hashlib.sha256()
+    z_end = zero_off + zero_len
+    pos = 0
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            c_end = pos + len(chunk)
+            if c_end > zero_off and pos < z_end:
+                ba = bytearray(chunk)
+                o0 = max(pos, zero_off) - pos
+                o1 = min(c_end, z_end) - pos
+                ba[o0:o1] = b"\x00" * (o1 - o0)
+                h.update(ba)
+            else:
+                h.update(chunk)
+            pos = c_end
+    return h.hexdigest()
+
+
 def pack_lossless_trailing_boot(
     pabl_path: Path, stock_path: Path, out_path: Path, target_bytes: int, allow_non_avb: bool
 ) -> dict[str, Any]:
@@ -1067,6 +1150,9 @@ def pack_lossless_trailing_boot(
             stock_pure_end, stock_ver = compute_boot_payload_end(shdr, stock_sz)
 
             has_lossless_avb = False
+            has_dup_avb_footer = False
+            dup_avb_footer_off = 0
+            warning_msg = ""
             orig_img_sz = 0
             orig_vb_off = 0
             vb_sz = 0
@@ -1089,10 +1175,34 @@ def pack_lossless_trailing_boot(
                         gap = osz - stock_pure_end
                         if gap > AVB_GKI_MAX_EXTRA_SIZE or (gap & 0xFFF) != 0:
                             return {"ok": False, "error": "原厂 boot 存在非预期 pre-AVB 间隙。"}
-                    if not is_stream_region_zero(sfs, osz, vbo - osz) or not is_stream_region_zero(
-                        sfs, vbo + vbs, fstart - (vbo + vbs)
-                    ):
-                        return {"ok": False, "error": "原厂 boot 在 payload/vbmeta/footer 之间存在非零未知数据。"}
+                    pre_span = find_nonzero_span(sfs, osz, vbo - osz)
+                    if pre_span is not None:
+                        return {
+                            "ok": False,
+                            "error": format_nonzero_diag(
+                                sfs, "pre-vbmeta", osz, vbo, pre_span[0], pre_span[1], pre_span[2],
+                                osz, vbo, vbs, fstart, stock_sz,
+                            ),
+                        }
+                    post_start = vbo + vbs
+                    post_span = find_nonzero_span(sfs, post_start, fstart - post_start)
+                    if post_span is not None:
+                        p_first, p_last, p_cnt = post_span
+                        is_exact_dup = False
+                        if p_first + 64 <= fstart and p_last < p_first + 64:
+                            sfs.seek(p_first)
+                            if sfs.read(64) == footer:
+                                is_exact_dup = True
+                                has_dup_avb_footer = True
+                                dup_avb_footer_off = p_first
+                        if not is_exact_dup:
+                            return {
+                                "ok": False,
+                                "error": format_nonzero_diag(
+                                    sfs, "post-vbmeta", post_start, fstart, p_first, p_last, p_cnt,
+                                    osz, vbo, vbs, fstart, stock_sz,
+                                ),
+                            }
                     sfs.seek(vbo)
                     if sfs.read(4) != b"AVB0":
                         return {"ok": False, "error": "原厂 boot 的 VBMeta 缺少 AVB0 魔数。"}
@@ -1169,9 +1279,22 @@ def pack_lossless_trailing_boot(
 
         if has_lossless_avb:
             recon_sha = reconstruct_stock_boot_sha256(out_path)
-            if recon_sha.lower() != stock_sha.lower():
-                return {"ok": False, "error": f"无损回溯重建 SHA-256 不一致！stock={stock_sha}, recon={recon_sha}"}
-            mode_used = "LOSSLESS_V2 (含无损 AVB 还原校验)"
+            expected_sha = (
+                sha256_file_with_zeroed_range(stock_path, dup_avb_footer_off, 64)
+                if has_dup_avb_footer
+                else stock_sha
+            )
+            if recon_sha.lower() != expected_sha.lower():
+                return {"ok": False, "error": f"无损回溯重建 SHA-256 不一致！expected={expected_sha}, recon={recon_sha}"}
+            if has_dup_avb_footer:
+                warning_msg = (
+                    f"检测到重复 64B AVBf 尾签残留 @ 0x{dup_avb_footer_off:x} "
+                    f"({dup_avb_footer_off / 1048576.0:.2f} MiB)，与分区末尾 AVBf 完全一致，"
+                    "已安全清理残留副本（本地 backups 仍完整保留原始备份）。"
+                )
+                mode_used = f"LOSSLESS_V2 (已忽略重复 AVBf @ 0x{dup_avb_footer_off:x})"
+            else:
+                mode_used = "LOSSLESS_V2 (含无损 AVB 还原校验)"
         else:
             with out_path.open("rb") as vfs:
                 verify_pabt_file(vfs, target_bytes)
@@ -1181,6 +1304,7 @@ def pack_lossless_trailing_boot(
         return {
             "ok": True,
             "mode_used": mode_used,
+            "warning": warning_msg,
             "output_sha256": sha256_file(out_path),
             "reconstructed_sha256": recon_sha,
             "output_size": target_bytes,
